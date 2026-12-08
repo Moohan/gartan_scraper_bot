@@ -10,6 +10,7 @@ on:
       - 'requirements-dev.txt'
       - 'requirements.txt'
       - 'Dockerfile'
+      - '.github/workflows/security.yml'
 
 permissions:
   contents: read           # For actions/checkout
