@@ -5,7 +5,7 @@ This guide is intended for users who want to run the Gartan Scraper Bot on their
 ## Prerequisites
 
 1. **Python 3.13+** installed on your system.
-2. **Valid Gartan Credentials**.
+2. **Valid Gartan credentials** for authorised live use only. Automated tests do not need a Gartan account.
 
 ## Initial Setup
 
@@ -31,6 +31,12 @@ This guide is intended for users who want to run the Gartan Scraper Bot on their
     GARTAN_USERNAME=your_username
     GARTAN_PASSWORD=your_password
     ```
+
+## Automated tests vs live use
+
+The pytest suite runs without connecting to Gartan; tests use fixtures or stub the login. Do not add Gartan credentials to the ordinary CI workflow, commit a `.env` file, or put real Gartan downloads in test fixtures or CI artifacts.
+
+Never run automated tests or the bot with a primary Gartan account. Only run against the real service on an approved private host with a separately authorised automation account. Enter credentials directly in that host's local `.env` and keep its logs, cache and database private.
 
 ## Running the Bot Locally
 

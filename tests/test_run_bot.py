@@ -6,8 +6,8 @@ import sys
 def _subprocess_env(extra=None):
     env = os.environ.copy()
     # Provide dummy credentials so run_bot does not assert
-    env.setdefault("GARTAN_USERNAME", "dummy_user")
-    env.setdefault("GARTAN_PASSWORD", "dummy_pass")
+    env["GARTAN_USERNAME"] = "dummy_user"
+    env["GARTAN_PASSWORD"] = "dummy_pass"
     if extra:
         env.update(extra)
     return env
@@ -51,12 +51,20 @@ def test_run_bot_cli_cache_preferred(tmp_path):
     )
 
 
-def test_run_bot_cli_cache_off(tmp_path):
+def test_run_bot_cli_without_cache_flag_stubs_login(tmp_path):
     crew_details = tmp_path / "crew_details.local"
     crew_details.write_text("Alex|Alex|555555555\n")
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    script = """\
+from unittest.mock import patch
+import run_bot
+
+with patch("run_bot.gartan_login_and_get_session", return_value=None) as login:
+    run_bot.main()
+    login.assert_called_once_with()
+"""
     result = subprocess.run(
-        [sys.executable, "run_bot.py", "--max-days", "1"],
+        [sys.executable, "-c", script, "--max-days", "1"],
         cwd=project_root,
         capture_output=True,
         text=True,
