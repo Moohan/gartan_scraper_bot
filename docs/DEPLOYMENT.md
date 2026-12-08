@@ -89,9 +89,9 @@ docker compose logs -f
 
 ### Updating to the Latest Release
 
-If the codebase on GitHub changes and a new tagged release or commit to `main` completes the CI workflow, the Docker image on Docker Hub will be updated automatically.
+GitHub Actions no longer publishes Docker images. A push to `main` or a version tag does not update an existing image. Previously published images remain available; verify that the image tag you intend to use exists and has been approved before pulling it.
 
-To pull those changes and seamlessly restart your container use:
+To pull a specifically configured, published image and restart the container, use:
 
 ```bash
 docker compose pull && docker compose up -d
