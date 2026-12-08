@@ -87,9 +87,9 @@ The easiest way to debug issues or see the scheduler in action is to review the 
 docker compose logs -f
 ```
 
-### Updating to the Latest Release
+### Updating to a Published Image
 
-GitHub Actions no longer publishes Docker images. A push to `main` or a version tag does not update an existing image. Previously published images remain available; verify that the image tag you intend to use exists and has been approved before pulling it.
+GitHub Actions no longer publishes Docker images. A push to `main` or a version tag does not update an existing image. Previously published images remain available; verify that the image tag you intend to use exists and has been approved before pulling it. To run a release that has no matching image, it must first be built and published separately under a specific tag.
 
 To pull a specifically configured, published image and restart the container, use:
 
@@ -105,4 +105,4 @@ docker compose down
 
 ### Migration Note
 
-If you are migrating from an older configuration (with `deploy/pi-docker-compose.yml` or `docker-compose.prod.yml`), those files have been removed. The unified `docker-compose.yml` now relies on `.env` overrides to handle custom paths and production-ready images. Simply set `DOCKER_IMAGE=jamesmcmahon0/gartan_scraper_bot:latest` and run `docker compose up -d`.
+If you are migrating from an older configuration (with `deploy/pi-docker-compose.yml` or `docker-compose.prod.yml`), those files have been removed. The unified `docker-compose.yml` now relies on `.env` overrides to handle custom paths and production-ready images. Set `DOCKER_IMAGE` to a specific published tag you have verified and approved, then run `docker compose up -d`.
