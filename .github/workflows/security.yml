@@ -10,6 +10,7 @@ on:
       - 'requirements-dev.txt'
       - 'requirements.txt'
       - 'Dockerfile'
+      - '.github/workflows/security.yml'
 
 permissions:
   contents: read           # For actions/checkout
@@ -48,10 +49,9 @@ jobs:
           echo "{}" > safety-report.json
         fi
         
-    - name: Run pip-audit
-      run: |
-        pip-audit --format=json --output=pip-audit-report.json || true
-        pip-audit
+    - name: Audit project dependencies with pip-audit
+      # Audit the project's resolved dependency trees, not the tools installed above.
+      run: pip-audit -r requirements.txt -r requirements-dev.txt --format=json --output=pip-audit-report.json
         
     - name: Upload security reports
       uses: actions/upload-artifact@v7
@@ -94,7 +94,7 @@ jobs:
         output: 'trivy-results.sarif'
         
     - name: Upload Trivy scan results to GitHub Security tab
-      uses: github/codeql-action/upload-sarif@v4.39.1
+      uses: github/codeql-action/upload-sarif@v4.39.5
       if: always()
       with:
         sarif_file: 'trivy-results.sarif'
