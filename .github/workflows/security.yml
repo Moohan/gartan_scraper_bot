@@ -48,10 +48,9 @@ jobs:
           echo "{}" > safety-report.json
         fi
         
-    - name: Run pip-audit
-      run: |
-        pip-audit --format=json --output=pip-audit-report.json || true
-        pip-audit
+    - name: Audit project dependencies with pip-audit
+      # Audit the project's resolved dependency trees, not the tools installed above.
+      run: pip-audit -r requirements.txt -r requirements-dev.txt --format=json --output=pip-audit-report.json
         
     - name: Upload security reports
       uses: actions/upload-artifact@v7
