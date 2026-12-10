@@ -13,6 +13,7 @@ import requests
 from bs4 import BeautifulSoup  # type: ignore
 from dotenv import load_dotenv  # type: ignore
 
+from snapshot_fetch import LIVE_SCOPE_VERIFIED
 from utils import log_debug
 
 
@@ -124,6 +125,8 @@ def fetch_station_feed_html(session) -> str | None:
     Returns:
         str: The HTML content of the page, or None if the request fails or session is not provided.
     """
+    if not LIVE_SCOPE_VERIFIED:
+        return None
     if not session:
         log_debug(
             "warn",
@@ -165,6 +168,9 @@ def gartan_login_and_get_session():
     """
     global _authenticated_session, _session_authenticated_time
     import time
+
+    if not LIVE_SCOPE_VERIFIED:
+        raise AuthenticationError("Source scope adapter is not verified")
 
     username, password = _get_credentials()
     # Debug log intentionally excludes credential values and credential-derived fields.
@@ -394,6 +400,8 @@ def fetch_grid_html_for_date(session, booking_date):
     Given an authenticated session and a booking_date (str, dd/mm/yyyy), fetch the grid HTML for that date.
     Returns grid_html or None.
     """
+    if not LIVE_SCOPE_VERIFIED:
+        return None
     schedule_url = SCHEDULE_URL
     payload = _build_schedule_payload(booking_date)
     headers = _get_schedule_headers()

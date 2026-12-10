@@ -343,28 +343,20 @@ def check_rules(available_crew: List[Dict]) -> Dict:
 
 
 def get_current_max_days() -> int:
-    """Determine how many days of data are currently in the database forward from now."""
+    """Return forward calendar days covered by stored snapshots, not positives."""
     try:
+        today = get_now().date()
         with get_db() as conn:
-            c = conn.cursor()
-            c.execute(
-                "SELECT end_time FROM crew_availability ORDER BY utc_epoch(end_time) DESC LIMIT 1"
-            )
-            row = c.fetchone()
-        if not row or not row[0]:
-            return 3  # Default if no data
-
-        max_end_time = row[0]
-        if isinstance(max_end_time, str):
-            max_end_time = datetime.fromisoformat(max_end_time)
-        max_end_time = ensure_london(max_end_time)
-
-        now = get_now()
-        delta = as_utc(max_end_time) - as_utc(now)
-        days = max(1, delta.days)
-        return days
-    except Exception as e:
-        logger.error(f"Error calculating max days: {e}")
+            dates = conn.execute(
+                "SELECT DISTINCT booking_date FROM snapshots WHERE resolution=60"
+            ).fetchall()
+        days = [
+            (datetime.strptime(row[0], "%d/%m/%Y").date() - today).days + 1
+            for row in dates
+        ]
+        return max(3, *days) if days else 3
+    except (sqlite3.Error, TypeError, ValueError):
+        logger.warning("Snapshot horizon unavailable")
         return 3
 
 
@@ -453,6 +445,7 @@ def ready():
     """Readiness is separate from liveness; no entity detail is public."""
     try:
         with get_db() as conn:
+            conn.execute("BEGIN")
             state = readiness(conn, get_now())
         return jsonify({"ready": state["ready"]}), 200 if state["ready"] else 503
     except Exception:
@@ -478,6 +471,7 @@ def root():
     try:
         now = get_now()
         with get_db() as conn:
+            conn.execute("BEGIN")
             rows = conn.execute("SELECT * FROM crew ORDER BY name").fetchall()
             crew_data = [
                 {
@@ -525,6 +519,7 @@ def root():
 def crew_status(id):
     try:
         with get_db() as conn:
+            conn.execute("BEGIN")
             if not conn.execute("SELECT 1 FROM crew WHERE id=?", (id,)).fetchone():
                 return jsonify({"error": "Not found"}), 404
             return jsonify(
@@ -539,6 +534,7 @@ def crew_status(id):
 def appliance_status(name):
     try:
         with get_db() as conn:
+            conn.execute("BEGIN")
             row = conn.execute(
                 "SELECT id FROM appliance WHERE name=?", (name,)
             ).fetchone()
@@ -657,6 +653,7 @@ def _legacy_appliance_status(name, now):
     """Preserve the historic combined estimate, with a consistent rule horizon."""
     now = as_utc(now)
     with get_db() as conn:
+        conn.execute("BEGIN")
         appliance = conn.execute(
             "SELECT id FROM appliance WHERE name = ?", (name,)
         ).fetchone()

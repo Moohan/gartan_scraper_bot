@@ -68,3 +68,9 @@ def test_launcher_timeout_and_day_limit(monkeypatch):
     launch.assert_not_called()
     assert job_runner.launch_job(3) == TIMED_OUT
     assert launch.call_args.kwargs["timeout"] == 300
+
+
+def test_corrupt_non_object_job_state(tmp_path):
+    path = str(tmp_path / "availability.db")
+    job_runner._status_path(path).write_text("[]", encoding="utf-8")
+    assert read_job_state(path) is None

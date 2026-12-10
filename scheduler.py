@@ -56,11 +56,12 @@ def check_database_health() -> bool:
         conn = sqlite3.connect(DB_PATH, detect_types=sqlite3.PARSE_DECLTYPES)
         try:
             register_time_functions(conn)
+            conn.execute("BEGIN")
             state = readiness(conn, get_now())
             return state["ready"]
         finally:
             conn.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, TypeError, ValueError):
         logger.warning("Database readiness unavailable")
         return False
 

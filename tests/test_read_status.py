@@ -112,3 +112,26 @@ def test_legacy_combined_duration_stops_at_rule_boundary(client_and_db, monkeypa
     assert client.get("/appliances/P22P6/available").get_json() is True
     assert client.get("/appliances/P22P6/duration").get_json() == "1.00h"
     assert client.get("/appliances/P22P6/status").get_json()["duration_seconds"] > 3600
+
+
+def test_horizon_includes_verified_negative_days(client_and_db):
+    client, conn = client_and_db
+    snapshot, grid = batch_day("07/06/2026", False)
+    ingest_batch(conn, [(replace(snapshot, observed_at=NOW), grid)])
+    with api_server.app.app_context():
+        assert api_server.get_current_max_days() == 7
+
+
+def test_status_routes_hold_a_read_transaction(client_and_db, monkeypatch):
+    client, conn = client_and_db
+    ingest(conn, 5, True)
+    original = api_server.entity_status
+
+    def checked(connection, *args):
+        assert connection.in_transaction
+        return original(connection, *args)
+
+    monkeypatch.setattr(api_server, "entity_status", checked)
+    assert client.get("/crew/1/status").status_code == 200
+    assert client.get("/appliances/Example%20Appliance/status").status_code == 200
+    assert client.get("/").status_code == 200

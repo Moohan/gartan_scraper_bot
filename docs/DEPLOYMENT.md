@@ -201,3 +201,8 @@ Use the synthetic parser, transaction and route tests instead of the removed
 live verification script. The remaining Excel utilities are local-only tools;
 never commit actual exports. Ordinary CI runs tests inside an isolated network
 namespace with empty upstream credentials.
+
+The consolidated implementation additionally refuses network sign-in and grid
+collection while the source scope adapter remains unverified, even if ingestion
+is unpaused. Do not bypass this code gate. Existing stored data and offline
+synthetic tests remain available.

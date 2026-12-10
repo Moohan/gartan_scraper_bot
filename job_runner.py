@@ -89,6 +89,8 @@ def read_job_state(db_path):
         state = json.loads(_status_path(db_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if not isinstance(state, dict):
+        return None
     if state.get("status") == "running" and not job_is_active(db_path):
         # A killed worker cannot write a terminal status. The recorded start
         # plus the released OS lock establish an interrupted job.
