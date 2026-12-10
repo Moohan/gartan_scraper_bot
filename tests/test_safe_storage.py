@@ -177,8 +177,11 @@ def test_unknown_slot_preserves_older_coverage_and_availability(tmp_path):
     assert blocks(conn, "crew_availability") == [
         (parse_uk_datetime("01/06/2026 1200"), parse_uk_datetime("01/06/2026 1300"))
     ]
-    assert conn.execute(
-        "SELECT observed_at FROM entity_coverage WHERE kind='crew' AND start_time=?",
-        (parse_uk_datetime("01/06/2026 1200"),),
-    ).fetchone()[0] == first[0].observed_at.isoformat()
+    assert (
+        conn.execute(
+            "SELECT observed_at FROM entity_coverage WHERE kind='crew' AND start_time=?",
+            (parse_uk_datetime("01/06/2026 1200"),),
+        ).fetchone()[0]
+        == first[0].observed_at.isoformat()
+    )
     conn.close()
