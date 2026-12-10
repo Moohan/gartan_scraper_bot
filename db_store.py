@@ -274,9 +274,7 @@ def _replace_entity(conn, kind, entity_id, coverage, positive):
         f"SELECT id, start_time, end_time FROM {table} WHERE {id_column} = ?",
         (entity_id,),
     ).fetchall()
-    previous = [
-        (row_id, (_utc(start), _utc(end))) for row_id, start, end in rows
-    ]
+    previous = [(row_id, (_utc(start), _utc(end))) for row_id, start, end in rows]
     desired = set(
         _merge_intervals(
             [
@@ -403,7 +401,9 @@ def ingest_batch(conn, batch, reset=False):
     appliance_names = set()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        prior_sources = set(conn.execute("SELECT DISTINCT source, station FROM snapshots"))
+        prior_sources = set(
+            conn.execute("SELECT DISTINCT source, station FROM snapshots")
+        )
         if not reset and prior_sources - {station_source}:
             raise ValueError("Database contains a different station/source")
         if reset:
@@ -444,15 +444,24 @@ def ingest_batch(conn, batch, reset=False):
                     conn.executemany(
                         "INSERT INTO entity_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         [
-                            (kind, entity_id, *key, ensure_london(start),
-                             ensure_london(end), observed_at)
+                            (
+                                kind,
+                                entity_id,
+                                *key,
+                                ensure_london(start),
+                                ensure_london(end),
+                                observed_at,
+                            )
                             for start, end in coverage
                         ],
                     )
         for (kind, entity_id), (coverage, positive) in entity_updates.items():
             _replace_entity(
-                conn, kind, entity_id, _merge_intervals(coverage),
-                _merge_intervals(positive)
+                conn,
+                kind,
+                entity_id,
+                _merge_intervals(coverage),
+                _merge_intervals(positive),
             )
     return len(crew_names), len(appliance_names)
 

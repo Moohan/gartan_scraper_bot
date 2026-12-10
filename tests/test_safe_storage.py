@@ -26,9 +26,7 @@ def batch_day(date, available=False, crew_names=("Example Crew",)):
             "crew_availability": [
                 {"name": name, "availability": slots()} for name in crew_names
             ],
-            "appliance_availability": {
-                "Example Appliance": {"availability": slots()}
-            },
+            "appliance_availability": {"Example Appliance": {"availability": slots()}},
         },
     )
 
@@ -46,7 +44,10 @@ def seed(conn):
         ):
             conn.execute(
                 f"INSERT INTO {table} ({id_column}, start_time, end_time) VALUES (1, ?, ?)",
-                (parse_uk_datetime("01/06/2026 1200"), parse_uk_datetime("04/06/2026 1200")),
+                (
+                    parse_uk_datetime("01/06/2026 1200"),
+                    parse_uk_datetime("04/06/2026 1200"),
+                ),
             )
 
 
@@ -92,12 +93,18 @@ def test_omitted_entity_keeps_availability_and_coverage(tmp_path):
         "SELECT * FROM entity_coverage WHERE kind='crew' AND entity_id=2"
     ).fetchall()
     ingest_batch(conn, [batch_day("01/06/2026", False)])
-    assert conn.execute(
-        "SELECT COUNT(*) FROM crew_availability WHERE crew_id=2"
-    ).fetchone()[0] == 1
-    assert conn.execute(
-        "SELECT * FROM entity_coverage WHERE kind='crew' AND entity_id=2"
-    ).fetchall() == prior
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM crew_availability WHERE crew_id=2"
+        ).fetchone()[0]
+        == 1
+    )
+    assert (
+        conn.execute(
+            "SELECT * FROM entity_coverage WHERE kind='crew' AND entity_id=2"
+        ).fetchall()
+        == prior
+    )
     conn.close()
 
 
@@ -107,12 +114,10 @@ def test_failed_transaction_rolls_back_data_metadata_and_users(tmp_path, reset):
     seed(conn)
     before = blocks(conn, "crew_availability")
     with conn:
-        conn.execute(
-            """
+        conn.execute("""
             CREATE TRIGGER fail_appliance BEFORE INSERT ON appliance_availability
             BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;
-            """
-        )
+            """)
     with pytest.raises(sqlite3.IntegrityError):
         ingest_batch(conn, [batch_day("05/06/2026", True)], reset=reset)
     assert blocks(conn, "crew_availability") == before
