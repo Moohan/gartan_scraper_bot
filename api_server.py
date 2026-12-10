@@ -59,7 +59,10 @@ app.config.update(
 @app.before_request
 def require_login():
     # Allow-list static assets and health check
-    if request.path.startswith("/static") or request.path.rstrip("/") in ("/health", "/ready"):
+    if request.path.startswith("/static") or request.path.rstrip("/") in (
+        "/health",
+        "/ready",
+    ):
         return
 
     if request.endpoint in ("login", "static", "health", "ready"):
@@ -546,7 +549,9 @@ def crew_status(id):
         with get_db() as conn:
             if not conn.execute("SELECT 1 FROM crew WHERE id=?", (id,)).fetchone():
                 return jsonify({"error": "Not found"}), 404
-            return jsonify(_status_for_display(entity_status(conn, "crew", id, get_now())))
+            return jsonify(
+                _status_for_display(entity_status(conn, "crew", id, get_now()))
+            )
     except Exception:
         logger.exception("Status unavailable")
         return jsonify({"error": "DB error"}), 500
@@ -556,7 +561,9 @@ def crew_status(id):
 def appliance_status(name):
     try:
         with get_db() as conn:
-            row = conn.execute("SELECT id FROM appliance WHERE name=?", (name,)).fetchone()
+            row = conn.execute(
+                "SELECT id FROM appliance WHERE name=?", (name,)
+            ).fetchone()
             if not row:
                 return jsonify({"error": "Not found"}), 404
             return jsonify(
@@ -681,9 +688,7 @@ def _legacy_appliance_status(name, now):
             "SELECT start_time, end_time FROM appliance_availability WHERE appliance_id=?",
             (appliance[0],),
         ).fetchall()
-        current = next(
-            ((s, e) for s, e in merge_intervals(rows) if s <= now < e), None
-        )
+        current = next(((s, e) for s, e in merge_intervals(rows) if s <= now < e), None)
         if current is None:
             return {"available": False, "duration": None}
         end = current[1]
@@ -702,9 +707,7 @@ def _legacy_appliance_status(name, now):
                 bounds.update((max(now, start), min(end, stop)))
                 periods.append((row, start, stop))
             for point in sorted(bounds)[:-1]:
-                active = {
-                    row["id"]: row for row, s, e in periods if s <= point < e
-                }
+                active = {row["id"]: row for row, s, e in periods if s <= point < e}
                 if not check_rules(list(active.values()))["rules_pass"]:
                     end = point
                     break

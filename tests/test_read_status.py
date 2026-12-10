@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import api_server
+import scheduler
 from db_store import ingest_batch, init_db
 from tests.test_safe_storage import batch_day
 
@@ -84,3 +85,30 @@ def test_unknown_appliance_slot_cannot_reuse_old_positive(client_and_db):
     assert data["freshness"] == "unknown"
     assert data["available"] is None
     assert client.get("/ready").status_code == 503
+
+
+def test_scheduler_and_api_agree_on_readiness(client_and_db, monkeypatch):
+    client, conn = client_and_db
+    monkeypatch.setattr(scheduler, "DB_PATH", api_server.DB_PATH)
+    monkeypatch.setattr(scheduler, "get_now", lambda: NOW)
+    ingest(conn, 5, False)
+    assert scheduler.check_database_health()
+    assert client.get("/ready").status_code == 200
+
+
+def test_legacy_combined_duration_stops_at_rule_boundary(client_and_db, monkeypatch):
+    client, conn = client_and_db
+    ingest(conn, 5, True)
+    # Generic synthetic predicate: one test member is needed, not a real rule.
+    monkeypatch.setattr(
+        api_server, "check_rules", lambda crew: {"rules_pass": bool(crew)}
+    )
+    with conn:
+        conn.execute("UPDATE appliance SET name='P22P6' WHERE id=1")
+        conn.execute(
+            "UPDATE crew_availability SET end_time=?",
+            (NOW + timedelta(hours=1),),
+        )
+    assert client.get("/appliances/P22P6/available").get_json() is True
+    assert client.get("/appliances/P22P6/duration").get_json() == "1.00h"
+    assert client.get("/appliances/P22P6/status").get_json()["duration_seconds"] > 3600

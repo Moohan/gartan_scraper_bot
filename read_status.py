@@ -8,6 +8,10 @@ from utils import LONDON_TZ
 CURRENT_MAX_AGE = timedelta(minutes=15)
 
 
+def _instant(value):
+    return as_utc(datetime.fromisoformat(value) if isinstance(value, str) else value)
+
+
 def _fresh(observed_at, now):
     age = as_utc(now) - as_utc(datetime.fromisoformat(observed_at))
     return timedelta(0) <= age <= CURRENT_MAX_AGE
@@ -46,7 +50,9 @@ def entity_status(conn, kind, entity_id, now):
         (kind, entity_id, *key),
     ).fetchall()
     coverage = merge_intervals(
-        (start, end) for start, end, stamp in rows if stamp == observed
+        (_instant(start), _instant(end))
+        for start, end, stamp in rows
+        if stamp == observed
     )
     current = next(((s, e) for s, e in coverage if s <= now < e), None)
     if current is None:
@@ -73,7 +79,10 @@ def entity_status(conn, kind, entity_id, now):
         sql = "SELECT start_time, end_time FROM crew_availability WHERE crew_id=?"
     else:
         raise ValueError("Invalid entity kind")
-    blocks = merge_intervals(conn.execute(sql, (entity_id,)).fetchall())
+    blocks = merge_intervals(
+        (_instant(start), _instant(end))
+        for start, end in conn.execute(sql, (entity_id,))
+    )
     positive = next(((s, e) for s, e in blocks if s <= now < e), None)
     if available is not None and available != (positive is not None):
         return result
