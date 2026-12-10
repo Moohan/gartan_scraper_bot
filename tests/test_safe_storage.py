@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from db_store import ingest_batch, init_db
-from snapshot_fetch import FetchResult, GridScope, HOURLY_SLOTS
+from snapshot_fetch import HOURLY_SLOTS, FetchResult, GridScope
 from utils import parse_uk_datetime
 
 
