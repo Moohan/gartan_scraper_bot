@@ -399,7 +399,10 @@ def retrieve_more():
         current_days = get_current_max_days()
         new_max_days = min(current_days + 7, MAX_DAYS)
         if current_days >= MAX_DAYS:
-            return jsonify({"status": "error", "message": "Maximum horizon reached"}), 400
+            return (
+                jsonify({"status": "error", "message": "Maximum horizon reached"}),
+                400,
+            )
         fetch_state = {"in_progress": True, "error": None}
 
         thread = threading.Thread(target=run_scraper_task, args=(new_max_days,))

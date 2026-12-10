@@ -326,7 +326,9 @@ class TestAPIEndpoints:
         self._login()
         """Test the /retrieve_more POST endpoint."""
         # Do not start a real subprocess in a route test.
-        monkeypatch.setattr(api_server.threading, "Thread", lambda **kwargs: FakeThread())
+        monkeypatch.setattr(
+            api_server.threading, "Thread", lambda **kwargs: FakeThread()
+        )
         # First call should succeed
         resp = self.client.post("/retrieve_more")
         assert resp.status_code == 200

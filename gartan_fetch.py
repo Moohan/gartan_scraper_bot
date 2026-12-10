@@ -499,7 +499,9 @@ if __name__ == "__main__":
     if ingestion_paused():
         raise SystemExit(3)
     if args.mode != "cache-only":
-        parser.error("The diagnostic command is offline-only; use run_bot.py for ingestion")
+        parser.error(
+            "The diagnostic command is offline-only; use run_bot.py for ingestion"
+        )
     session = None
     result = fetch_snapshot_for_date(
         session, args.date, cache_minutes=args.cache_minutes, cache_mode=args.mode

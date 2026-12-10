@@ -109,14 +109,10 @@ def _ingest(args, reset):
                 )
                 sys.exit(2)
 
-            logger.warning(
-                "Authentication failed; no authenticated session available"
-            )
+            logger.warning("Authentication failed; no authenticated session available")
             session = None
         except Exception as e:
-            logger.warning(
-                "Unexpected login error; no authenticated session available"
-            )
+            logger.warning("Unexpected login error; no authenticated session available")
             session = None
     else:
         logger.info(
