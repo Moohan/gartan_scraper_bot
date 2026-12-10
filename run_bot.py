@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List
 
 from cli import CliArgs, create_argument_parser
-from config import config
+from config import config, ingestion_paused
 from db_store import (
     init_db,
     insert_appliance_availability,
@@ -62,6 +62,10 @@ def main():
     except ValueError as e:
         logger.error(f"Invalid arguments: {e}")
         sys.exit(1)
+
+    if ingestion_paused():
+        logger.info("Ingestion paused; no authentication or database writes attempted")
+        sys.exit(3)
 
     today = datetime.now()
 

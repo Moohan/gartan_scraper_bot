@@ -17,7 +17,7 @@ from datetime import timedelta
 
 import schedule
 
-from config import Config
+from config import Config, ingestion_paused
 from utils import get_auth_lock_info, get_now, is_auth_locked
 
 # Configure logging
@@ -91,6 +91,9 @@ def check_database_health() -> bool:
 
 def run_scraper(max_days: int = 3) -> bool:
     """Run the scraper with specified parameters"""
+    if ingestion_paused():
+        logger.info("Ingestion paused; skipping scraper run")
+        return False
     try:
         check_auth_lock()
         logger.info(f"Starting scraper run for {max_days} days")
@@ -134,6 +137,9 @@ def run_scraper(max_days: int = 3) -> bool:
 def scheduled_scrape():
     """Scheduled scraper run with intelligent parameters"""
     logger.info("=" * 50)
+    if ingestion_paused():
+        logger.info("Ingestion paused; skipping scheduled scrape")
+        return
     logger.info("Starting scheduled scrape")
 
     # Check current database health
@@ -168,6 +174,9 @@ def scheduled_scrape():
 
 def initial_data_check():
     """Check if we need to do an initial scrape on startup"""
+    if ingestion_paused():
+        logger.info("Ingestion paused; skipping startup scrape")
+        return
     logger.info("Performing initial data check...")
 
     if not check_database_health():
@@ -188,7 +197,8 @@ def main():
     logger.info("Scheduling scraper to run every 5 minutes")
 
     # Perform initial data check
-    check_auth_lock()
+    if not ingestion_paused():
+        check_auth_lock()
     initial_data_check()
 
     # Schedule the scraper to run every 5 minutes

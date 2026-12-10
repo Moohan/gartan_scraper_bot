@@ -61,6 +61,30 @@ docker compose up -d
 
 > Note: The initial startup may take several minutes while the scheduler performs the first data fetch and populates the database.
 
+### Start with ingestion paused
+
+Before starting a changed deployment, stop the old container to stop its
+worker, take a verified backup, and set `GARTAN_INGESTION_PAUSED=true` in `.env`.
+Use an image containing the pause implementation; older images ignore this setting.
+
+```bash
+docker compose stop
+docker compose up -d --force-recreate
+```
+
+Check the startup logs for `Ingestion paused; skipping startup scrape` and
+verify that the authenticated `/fetch_status` endpoint reports `paused: true`.
+The read API remains accessible; an authenticated POST to `/retrieve_more`
+returns HTTP 503 and does not start a job. The CLI also refuses ingestion
+(exit status 3). No initial, periodic or daily scrape is launched while paused.
+A paused API may still initialise its local schema and user account on startup;
+this is not a database read-only mode. Keep the backup until verification is complete.
+
+Resume only after checking the read paths and obtaining any required service-owner
+approval: set `GARTAN_INGESTION_PAUSED=false` and recreate the container. Changing
+`.env` without recreation does not change an existing container's environment.
+For local CLI use, export the same environment variable before launching Python.
+
 ## 3. Verify Deployment & Health
 
 Check the API endpoint to ensure the core services are healthy.

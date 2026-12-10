@@ -24,7 +24,7 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from config import config
+from config import config, ingestion_paused
 from db_store import ensure_admin_user
 from gartan_fetch import fetch_station_feed_html
 from parse_grid import parse_station_feed_html
@@ -383,6 +383,11 @@ def run_scraper_task(max_days: int):
     """Run the scraper in a background thread."""
     global fetch_state
 
+    if ingestion_paused():
+        with fetch_lock:
+            fetch_state = {"in_progress": False, "error": "Ingestion paused"}
+        return
+
     # Check for authentication lock before starting
     if is_auth_locked():
         logger.error("Cannot start background fetch: Authentication lock is active.")
@@ -426,6 +431,8 @@ def retrieve_more():
     """Trigger a fetch for 7 more days of data."""
     global fetch_state
     with fetch_lock:
+        if ingestion_paused():
+            return jsonify({"status": "error", "message": "Ingestion paused"}), 503
         if fetch_state["in_progress"]:
             return (
                 jsonify({"status": "error", "message": "Fetch already in progress"}),
@@ -449,7 +456,7 @@ def retrieve_more():
 def fetch_status():
     """Return the current status of the background fetch."""
     with fetch_lock:
-        return jsonify(fetch_state)
+        return jsonify({**fetch_state, "paused": ingestion_paused()})
 
 
 # --- Routes ---
