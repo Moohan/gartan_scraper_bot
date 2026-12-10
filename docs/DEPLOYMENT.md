@@ -164,3 +164,40 @@ values are retained as null, not zero or false. The text status parser is
 provisional pending verification of the approved response. It does not expose
 source identifiers, raw tooltips or personal absence reasons in the API.
 Local rule estimates are not a substitute for the displayed source status.
+
+### Shared ingestion worker and outcomes
+
+The scheduler, manual refresh and direct ingestion CLI use one cross-process
+SQLite lease beside the configured data database. Use a local filesystem with
+working SQLite locks, not a network filesystem or a separate data volume for
+each worker. Do not delete the lease file while a process is running. The OS
+releases its lock when the process exits. A competing job exits with code 4
+without initiating upstream work or replacing the active job's outcome.
+
+The scheduler and API use the same subprocess launcher with a 300-second
+timeout. The CLI accepts at most 31 forward days (plus week alignment), uses
+bounded request timeouts and checks its collection deadline before committing.
+A failed or interrupted job leaves the previous verified batch intact unless
+it had already committed successfully. The atomic ingestion-job JSON file in
+the data directory records sanitised timestamps and outcome codes; `/fetch_status`
+reports it alongside the current lease state. A recorded running job whose
+lock has been released is reported as interrupted. A successful ingest can
+still be stale: use `/ready` and the structured status responses, not job exit
+code or file modification time, for freshness.
+
+For rollback, stop all ingestion workers (or stop the container), verify the
+backup before replacing the database, and start the prior approved image with
+its matching database while paused. Never delete an authentication lock merely
+to force another retry. Do not publish or share caches, databases or logs.
+
+### Offline fixture and script audit
+
+The unused station-display fixture had no verified synthetic provenance and
+was removed from the current tree, along with tracked Python bytecode and old
+live verification and personal-ID lookup scripts. This does not remove their
+prior Git history. If any historical material is found to contain personal
+information, review it with the service owner before further distribution.
+Use the synthetic parser, transaction and route tests instead of the removed
+live verification script. The remaining Excel utilities are local-only tools;
+never commit actual exports. Ordinary CI runs tests inside an isolated network
+namespace with empty upstream credentials.

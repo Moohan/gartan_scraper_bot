@@ -17,6 +17,11 @@ from api_server import app
 from db_store import init_db
 
 
+class FakeThread:
+    def start(self):
+        pass
+
+
 class TestAPIEndpoints:
     """Test API server HTTP endpoints."""
 
@@ -317,9 +322,11 @@ class TestAPIEndpoints:
             503,
         ]  # Various error responses acceptable
 
-    def test_retrieve_more_endpoint(self):
+    def test_retrieve_more_endpoint(self, monkeypatch):
         self._login()
         """Test the /retrieve_more POST endpoint."""
+        # Do not start a real subprocess in a route test.
+        monkeypatch.setattr(api_server.threading, "Thread", lambda **kwargs: FakeThread())
         # First call should succeed
         resp = self.client.post("/retrieve_more")
         assert resp.status_code == 200

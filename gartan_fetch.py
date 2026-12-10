@@ -131,11 +131,11 @@ def fetch_station_feed_html(session) -> str | None:
         )
         return None
     try:
-        response = session.get(STATION_FEED_URL)
+        response = session.get(STATION_FEED_URL, timeout=(5, 20))
         response.raise_for_status()  # Raise an exception for bad status codes
         return response.text
     except requests.exceptions.RequestException as e:
-        log_debug("error", f"Failed to fetch station feed: {e}")
+        log_debug("error", "Failed to fetch station feed")
         return None
 
 
@@ -215,22 +215,22 @@ def gartan_login_and_get_session():
 
         return session
     except AuthenticationError as e:
-        log_debug("error", f"Authentication failed: {str(e)}")
+        log_debug("error", "Authentication failed")
         # Clear any cached session on auth failures to avoid leaking state between calls/tests
         _authenticated_session = None
         _session_authenticated_time = None
         raise  # Re-raise auth errors to stop retries
     except requests.exceptions.RequestException as e:
         # Network-level issues should return None so callers/tests can handle retries
-        log_debug("error", f"Network error during login: {e}")
+        log_debug("error", "Network error during login")
         _authenticated_session = None
         _session_authenticated_time = None
         return None
     except Exception as e:
-        log_debug("error", f"Unexpected error during login: {str(e)}")
+        log_debug("error", "Unexpected error during login")
         _authenticated_session = None
         _session_authenticated_time = None
-        raise AuthenticationError(f"Login failed due to unexpected error: {str(e)}")
+        raise AuthenticationError("Unexpected login error") from e
 
 
 def _get_login_form(session):
@@ -238,13 +238,7 @@ def _get_login_form(session):
     Retrieve the login form from the login page.
     Returns the form element and the response object.
     """
-    resp = session.get(LOGIN_URL)
-    # Some test fakes may not provide a full requests.Session-like cookies API; be defensive
-    try:
-        cookies_dict = session.cookies.get_dict()
-    except Exception:
-        cookies_dict = {}
-    log_debug("session", f"Initial cookies: {cookies_dict}")
+    resp = session.get(LOGIN_URL, timeout=(5, 20))
 
     # Try lxml parser first for speed/consistency, but fall back to built-in parser when lxml is not available
     try:
@@ -350,21 +344,11 @@ def _post_login(session, post_url, payload, headers):
     Raises AuthenticationError if login fails.
     """
     encoded_payload = urlencode(payload)
-    try:
-        before_cookies = session.cookies.get_dict()
-    except Exception:
-        before_cookies = {}
-    log_debug("session", f"Cookies before login POST: {before_cookies}")
-    # Some test doubles may not accept allow_redirects kw; call without extra kwargs
-    login_resp = session.post(post_url, data=encoded_payload, headers=headers)
-    try:
-        after_cookies = session.cookies.get_dict()
-    except Exception:
-        after_cookies = {}
-    log_debug("session", f"Cookies after login POST: {after_cookies}")
+    login_resp = session.post(
+        post_url, data=encoded_payload, headers=headers, timeout=(5, 20)
+    )
     if login_resp.status_code != 200:
         log_debug("error", f"Login POST failed with status: {login_resp.status_code}")
-        log_debug("error", f"Response content: {login_resp.text}")
         raise AuthenticationError(
             "Login request failed - incorrect credentials", is_credential_failure=True
         )
@@ -388,7 +372,7 @@ def _get_data_page(session, headers):
         AuthenticationError: If authentication check fails.
     """
     try:
-        data_resp = session.get(DATA_URL, headers=headers)
+        data_resp = session.get(DATA_URL, headers=headers, timeout=(5, 20))
         if data_resp.status_code != 200:
             log_debug("error", f"Failed to retrieve data page: {data_resp.status_code}")
             raise AuthenticationError(f"Access denied (HTTP {data_resp.status_code})")
@@ -401,8 +385,8 @@ def _get_data_page(session, headers):
     except AuthenticationError:
         raise
     except Exception as e:
-        log_debug("error", f"Unexpected error checking authentication: {str(e)}")
-        raise AuthenticationError(f"Failed to verify login: {str(e)}")
+        log_debug("error", "Unexpected error checking authentication")
+        raise AuthenticationError("Failed to verify login") from e
 
 
 def fetch_grid_html_for_date(session, booking_date):
@@ -476,7 +460,9 @@ def _post_schedule_request(session, schedule_url, payload, headers, booking_date
         "}"
     )
 
-    schedule_resp = session.post(schedule_url, headers=headers, data=raw_payload)
+    schedule_resp = session.post(
+        schedule_url, headers=headers, data=raw_payload, timeout=(5, 20)
+    )
     if schedule_resp.status_code != 200:
         log_debug(
             "error",
@@ -487,7 +473,7 @@ def _post_schedule_request(session, schedule_url, payload, headers, booking_date
         grid_html = schedule_resp.json().get("d", "")
         return grid_html
     except Exception as e:
-        log_debug("error", f"Could not extract grid HTML for {booking_date}: {e}")
+        log_debug("error", "Could not extract grid HTML")
         return None
 
 
@@ -495,7 +481,6 @@ if __name__ == "__main__":
     import argparse
 
     from config import ingestion_paused
-    from utils import is_auth_locked
 
     parser = argparse.ArgumentParser(description="Inspect a scoped grid snapshot.")
     parser.add_argument("date", help="Booking date in dd/mm/yyyy format")
@@ -513,9 +498,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if ingestion_paused():
         raise SystemExit(3)
-    if args.mode != "cache-only" and is_auth_locked():
-        raise SystemExit(2)
-    session = None if args.mode == "cache-only" else gartan_login_and_get_session()
+    if args.mode != "cache-only":
+        parser.error("The diagnostic command is offline-only; use run_bot.py for ingestion")
+    session = None
     result = fetch_snapshot_for_date(
         session, args.date, cache_minutes=args.cache_minutes, cache_mode=args.mode
     )
