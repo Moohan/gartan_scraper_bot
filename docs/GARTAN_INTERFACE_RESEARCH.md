@@ -171,3 +171,15 @@ control in PR 0 must be implemented and tested before deploying any of PRs 1–6
    do not add live credentials to GitHub Actions. Stop on rejected sign-in
    rather than retrying. Keep CI and ordinary review offline, and keep
    Docker publishing and deployment out of these PRs.
+
+### Snapshot validation deployment gate
+
+PR 1 introduces a typed snapshot and scope-verification boundary. The browser
+review did not verify which fields in the scraper's response independently
+identify its station and date. The production scope observer therefore returns
+unknown until an approved, supported response contract can be verified. It
+must not echo request values as evidence. Synthetic tests inject an observer to
+exercise matching, mismatched and unknown scope. Keep ingestion paused until
+the real adapter is verified; existing stored data remains available. Legacy
+date-only cache files are not treated as verified snapshots. A failed or
+partial batch exits unsuccessfully without opening the database for writes.

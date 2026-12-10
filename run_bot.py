@@ -18,7 +18,7 @@ from db_store import (
 )
 from gartan_fetch import (
     AuthenticationError,
-    fetch_and_cache_grid_html,
+    fetch_snapshot_for_date,
     gartan_login_and_get_session,
 )
 from logging_config import get_logger, setup_logging
@@ -67,10 +67,17 @@ def main():
         logger.info("Ingestion paused; no authentication or database writes attempted")
         sys.exit(3)
 
+    reset = os.environ.get("RESET_DB", "false").lower() == "true" or args.fresh_start
+    if args.max_days < 1 or (reset and args.cache_mode in ("cache-only", "cache-first")):
+        logger.error("Invalid day count or incompatible reset/cache options")
+        sys.exit(1)
+    if reset:
+        args.cache_mode = "no-cache"
+
     today = datetime.now()
 
-    # Check for authentication lock
-    if is_auth_locked():
+    # Offline reads do not require an authentication session.
+    if args.cache_mode != "cache-only" and is_auth_locked():
         logger.critical(
             f"🔒 Authentication lock active: {config.auth_lock_path}. "
             "Scraping is halted to prevent account lockout. "
@@ -118,66 +125,66 @@ def main():
     # Calculate week-aligned date range for weekly availability tracking
     start_date, effective_max_days = get_week_aligned_date_range(args.max_days)
 
-    # Clean up old cache files if not using cache
-    if args.cache_mode is None:
-        cleanup_old_cache_files(config.cache_dir, today)
-
     daily_crew_lists: List[List[Dict[str, Any]]] = []
     daily_appliance_lists: List[Dict[str, Any]] = []
 
     logger.info(f"Fetching {effective_max_days} days of availability (week-aligned)...")
     start_time = time.time()
 
-    # Determine if we should reset the database
-    reset = os.environ.get("RESET_DB", "false").lower() == "true" or args.fresh_start
+    booking_dates = [
+        (start_date + timedelta(days=i)).strftime("%d/%m/%Y")
+        for i in range(effective_max_days)
+    ]
+    incomplete = 0
+    cached = 0
 
-    if args.fresh_start:
-        logger.info(
-            "🔄 Fresh start requested - clearing database and forcing complete rescrape"
+    for i, date in enumerate(booking_dates):
+        logger.info(f"Processing day {i+1}/{effective_max_days}: {date}")
+        days_from_today = (
+            datetime.strptime(date, "%d/%m/%Y").date() - today.date()
+        ).days
+        snapshot = fetch_snapshot_for_date(
+            session,
+            date,
+            cache_dir=config.cache_dir,
+            cache_minutes=config.get_cache_minutes(days_from_today),
+            cache_mode=args.cache_mode,
         )
-        # Override cache mode to ensure fresh data fetching
-        args.cache_mode = "no-cache"
+        if not snapshot.usable:
+            incomplete += 1
+            logger.warning(
+                "Snapshot not usable: %s (%s)", snapshot.status, snapshot.reason
+            )
+        else:
+            if snapshot.source == "cache":
+                cached += 1
+            try:
+                assert snapshot.html is not None
+                result = parse_grid_html(snapshot.html, date)
+                daily_crew_lists.append(result["crew_availability"])
+                daily_appliance_lists.append(result["appliance_availability"])
+            except Exception:
+                incomplete += 1
+                logger.error("Validated snapshot could not be parsed")
 
+        elapsed = time.time() - start_time
+        eta = elapsed / (i + 1) * (len(booking_dates) - i - 1)
+        logger.info(f"Progress: {i+1}/{len(booking_dates)} days | ETA: {int(eta)}s")
+
+    if incomplete or not daily_crew_lists:
+        logger.error(
+            "Ingest incomplete (%s of %s days); existing database left unchanged",
+            incomplete,
+            len(booking_dates),
+        )
+        sys.exit(1)
+    logger.info(
+        "Validated %s days (%s from cache); original cache timestamps retained",
+        len(booking_dates),
+        cached,
+    )
     db_conn = init_db(reset=reset)
     try:
-        booking_dates = [
-            (start_date + timedelta(days=i)).strftime("%d/%m/%Y")
-            for i in range(effective_max_days)
-        ]
-
-        for i, date in enumerate(booking_dates):
-            logger.info(f"Processing day {i+1}/{effective_max_days}: {date}")
-
-            days_from_today = (
-                datetime.strptime(date, "%d/%m/%Y").date() - today.date()
-            ).days
-            cache_minutes = config.get_cache_minutes(days_from_today)
-
-            # fetch_and_cache_grid_html handles cache logic internally
-            html = fetch_and_cache_grid_html(
-                session,
-                date,
-                cache_dir=config.cache_dir,
-                cache_minutes=cache_minutes,
-                cache_mode=args.cache_mode,
-            )
-
-            if html:
-                try:
-                    result = parse_grid_html(html, date)
-                    crew_list = result.get("crew_availability", [])
-                    appliance_obj = result.get("appliance_availability", {})
-                    daily_crew_lists.append(crew_list)
-                    daily_appliance_lists.append(appliance_obj)
-                except Exception:
-                    logger.exception(f"Error parsing data for {date}")
-
-            # Log progress
-            elapsed = time.time() - start_time
-            avg_per_day = elapsed / (i + 1)
-            eta = avg_per_day * (len(booking_dates) - (i + 1))
-            logger.info(f"Progress: {i+1}/{len(booking_dates)} days | ETA: {int(eta)}s")
-
         # All data is fetched and parsed, now process it
         crew_list_agg = aggregate_crew_availability(daily_crew_lists)
 
