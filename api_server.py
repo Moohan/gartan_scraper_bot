@@ -347,7 +347,9 @@ def get_current_max_days() -> int:
     try:
         with get_db() as conn:
             c = conn.cursor()
-            c.execute("SELECT end_time FROM crew_availability ORDER BY utc_epoch(end_time) DESC LIMIT 1")
+            c.execute(
+                "SELECT end_time FROM crew_availability ORDER BY utc_epoch(end_time) DESC LIMIT 1"
+            )
             row = c.fetchone()
         if not row or not row[0]:
             return 3  # Default if no data

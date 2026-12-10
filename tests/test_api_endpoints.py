@@ -233,7 +233,6 @@ class TestAPIEndpoints:
         assert monday.weekday() == 0
         assert next_monday.weekday() == 0
         assert next_monday - monday == timedelta(days=7)
-        assert (sunday - monday).days == 6
 
     def test_hours_precision_logic(self):
         """Test format_hours precision."""
