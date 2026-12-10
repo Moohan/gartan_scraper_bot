@@ -68,7 +68,9 @@ def main():
         sys.exit(3)
 
     reset = os.environ.get("RESET_DB", "false").lower() == "true" or args.fresh_start
-    if args.max_days < 1 or (reset and args.cache_mode in ("cache-only", "cache-first")):
+    if args.max_days < 1 or (
+        reset and args.cache_mode in ("cache-only", "cache-first")
+    ):
         logger.error("Invalid day count or incompatible reset/cache options")
         sys.exit(1)
     if reset:

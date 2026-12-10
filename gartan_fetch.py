@@ -500,7 +500,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Inspect a scoped grid snapshot.")
     parser.add_argument("date", help="Booking date in dd/mm/yyyy format")
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--no-cache", dest="mode", action="store_const", const="no-cache")
+    modes.add_argument(
+        "--no-cache", dest="mode", action="store_const", const="no-cache"
+    )
     modes.add_argument(
         "--cache-first", dest="mode", action="store_const", const="cache-first"
     )
