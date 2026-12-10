@@ -40,7 +40,7 @@ Seeing an affordance does not establish that every role has access to it.
   classes and inline colour. The observed appliance status descriptions are a
   useful candidate for a semantic cross-check, but the same attributes have
   not been verified in the bot's response payload on this review.
-- Part of appliance extraction prefers a single configured appliance before
+- Part of appliance extraction prefers a single hard-coded appliance before
   using a more generic section fallback. A synthetic grid with multiple
   appliances is a better migration gate than assuming the desktop view and
   every service response have identical markup.
@@ -119,10 +119,12 @@ observations describe the rendered desktop page, not a captured scraper response
 
 Keep this research PR documentation-only. Implement the following as small,
 ordered follow-up PRs. Each PR should add the regression tests for the change
-it makes and leave existing clients and deployments usable.
+it makes and leave existing clients and deployments usable. The ingestion pause
+control in PR 0 must be implemented and tested before deploying any of PRs 1–6.
 
 | PR | Scope and dependencies | Done when |
 | --- | --- | --- |
+| **0. Provide a deploy-time ingestion pause** | Add a default-compatible pause control shared by all ingestion entry points, including scheduler startup, periodic and daily runs, and manual refresh. The read-only API must remain usable when paused. Document how to activate and verify the pause before starting a deployment, and how to resume deliberately. | Offline tests prove that an unhealthy or empty database on startup, scheduled jobs and manual refresh cannot initiate a scrape while paused. The deployment procedure demonstrates activating the pause before starting services, verifying it and explicitly resuming. No production deployment is required to merge this prerequisite. |
 | **1. Validate snapshots and stop silent cache fallback** | Define a typed fetch result with source, requested and observed scope, resolution, timestamps, completeness and failure reason. Resolve cache mode before login; cache-only is offline, and no-cache cannot read the cache. Validate returned scope and expected sections before replacing cached data. Report partial, stale and failed results explicitly. Start with the supported hourly view. | Synthetic fixtures cover a valid hourly grid, a signed-out/wrong-scope response, missing sections and stale cache. Failed or partial results cannot overwrite a last-good snapshot or be reported as a fresh success. The last-good data is still available with its original timestamp. |
 | **2. Make SQLite refresh and rebuild non-destructive** | Build on PR 1. Add explicit per-entity coverage and transaction boundaries. Replace only verified coverage, splitting old blocks at boundaries; preserve uncovered dates and omitted entities. Stage and validate rebuilds before activating them. Preserve the users table. | Tests cover a missing middle day, either tail of a crossing block, omitted rows, an injected rollback and a failed full rebuild with existing users. Test migration on an existing synthetic database, not just a clean one. Document how to back up and restore before enabling writes. |
 | **3. Apply one time model throughout** | Build on PR 2. Use explicit half-open UTC intervals for parsing, storage, current status and duration. Keep local time for display and weekly grouping. Never bridge a gap or assume the final slot is 15 minutes. Keep non-hourly support off until the alternative layout is verified. | A one-hour slot is one hour; future-only and expired intervals are not current; an unknown gap is not extended. Tests cover midnight, UK clock changes, Monday boundaries and synthetic non-hourly intervals. |
@@ -156,8 +158,11 @@ it makes and leave existing clients and deployments usable.
    next dependent PR. Neither a green test nor this research approves live use.
 2. **Before any deployment:** verify migrations on a disposable synthetic
    copy, take a recoverable backup of the existing data, and exercise rollback.
-   Keep ingestion disabled on an initial deploy until the new read paths and
-   readiness behaviour have been checked. If a check fails, stop the worker,
+   Before deploying any follow-up, implement and test the pause control in PR 0
+   and document its activation in the deployment procedure. Activate and verify
+   it before starting services: the current scheduler can scrape immediately
+   on startup if its database health check fails. Keep ingestion disabled until
+   the new read paths and readiness behaviour have been checked. If a check fails, stop the worker,
    preserve the last good snapshot and roll back from the verified backup
    where required; do not reset or trigger a rescrape to recover.
 3. **Before any live validation:** obtain separate service-owner approval for
