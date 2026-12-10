@@ -9,6 +9,7 @@ from snapshot_fetch import HOURLY_SLOTS
 from time_model import as_utc as _utc
 from time_model import merge_intervals as _merge_intervals
 from time_model import slot_intervals as _slot_intervals
+from time_model import slot_start
 from utils import ensure_london
 
 # Configure sqlite3 datetime adapters for Python 3.12+ compatibility
@@ -97,6 +98,27 @@ CREATE TABLE IF NOT EXISTS entity_coverage (
 );
 """
 
+RULE_COUNTS_TABLE = """
+CREATE TABLE IF NOT EXISTS rule_slot_counts (
+    source TEXT NOT NULL, station TEXT NOT NULL, booking_date TEXT NOT NULL,
+    resolution INTEGER NOT NULL, label TEXT NOT NULL, occurrence INTEGER NOT NULL,
+    metric TEXT NOT NULL CHECK(metric IN ('required', 'available')),
+    start_time DATETIME NOT NULL, count INTEGER, observed_at TEXT NOT NULL,
+    PRIMARY KEY(source, station, booking_date, resolution, label, occurrence,
+                metric, start_time)
+);
+"""
+
+APPLIANCE_STATUS_TABLE = """
+CREATE TABLE IF NOT EXISTS appliance_slot_status (
+    source TEXT NOT NULL, station TEXT NOT NULL, booking_date TEXT NOT NULL,
+    resolution INTEGER NOT NULL, appliance_id INTEGER NOT NULL,
+    start_time DATETIME NOT NULL, available INTEGER, provenance TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(source, station, booking_date, resolution, appliance_id, start_time)
+);
+"""
+
 ENTITY_TABLES = {
     "crew": ("crew_availability", "crew_id"),
     "appliance": ("appliance_availability", "appliance_id"),
@@ -117,6 +139,8 @@ def init_db(db_path: str = DB_PATH, reset: bool = False):
     c.execute(USERS_TABLE)
     c.execute(SNAPSHOT_TABLE)
     c.execute(COVERAGE_TABLE)
+    c.execute(RULE_COUNTS_TABLE)
+    c.execute(APPLIANCE_STATUS_TABLE)
     # Idempotent indexes to prevent duplicate block inserts
     c.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_crew_block ON crew_availability(crew_id,start_time,end_time)"
@@ -258,7 +282,18 @@ def _stage_batch(batch, reset):
                 raise ValueError("Rebuild cannot replace unknown slots")
             coverage, positive = _slot_intervals(availability, scope.resolution)
             entities.append((kind, name, info, coverage, positive))
-        staged.append((snapshot, entities))
+        rules = grid.get("skills_data", {}).get("rules", [])
+        for row in rules:
+            if (
+                row["metric"] not in ("required", "available")
+                or set(row["counts"]) != expected
+                or any(
+                    value is not None and (type(value) is not int or value < 0)
+                    for value in row["counts"].values()
+                )
+            ):
+                raise ValueError("Invalid rule series")
+        staged.append((snapshot, entities, rules))
     if len(station_sources) != 1:
         raise ValueError("The existing database supports only one station/source")
     return staged, next(iter(station_sources))
@@ -326,6 +361,54 @@ def _replace_coverage(conn, kind, entity_id, key, observed_at, coverage):
     )
 
 
+def _record_rule_counts(conn, key, observed_at, rules):
+    """Store only normalised counts; no raw HTML or individual absence reasons."""
+    conn.execute(
+        """DELETE FROM rule_slot_counts
+        WHERE source=? AND station=? AND booking_date=? AND resolution=?""",
+        key,
+    )
+    conn.executemany(
+        "INSERT INTO rule_slot_counts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                *key,
+                row["label"],
+                row["occurrence"],
+                row["metric"],
+                slot_start(slot),
+                count,
+                observed_at,
+            )
+            for row in rules
+            for slot, count in row["counts"].items()
+        ],
+    )
+
+
+def _record_appliance_status(conn, key, observed_at, entity_id, info):
+    conn.execute(
+        """DELETE FROM appliance_slot_status
+        WHERE source=? AND station=? AND booking_date=? AND resolution=?
+            AND appliance_id=?""",
+        (*key, entity_id),
+    )
+    conn.executemany(
+        "INSERT INTO appliance_slot_status VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                *key,
+                entity_id,
+                slot_start(slot),
+                value,
+                info.get("provenance", {}).get(slot, "unknown"),
+                observed_at,
+            )
+            for slot, value in info["availability"].items()
+        ],
+    )
+
+
 def ingest_batch(conn, batch, reset=False):
     """Atomically replace only verified entity coverage; preserve users.
 
@@ -345,6 +428,8 @@ def ingest_batch(conn, batch, reset=False):
         if reset:
             for table in (
                 "entity_coverage",
+                "rule_slot_counts",
+                "appliance_slot_status",
                 "snapshots",
                 "crew_availability",
                 "appliance_availability",
@@ -353,8 +438,9 @@ def ingest_batch(conn, batch, reset=False):
             ):
                 conn.execute(f"DELETE FROM {table}")
         entity_updates = {}
-        for snapshot, entities in staged:
+        for snapshot, entities, rules in staged:
             key, observed_at = _record_snapshot(conn, snapshot)
+            _record_rule_counts(conn, key, observed_at, rules)
             for kind, name, info, coverage, positive in entities:
                 if kind == "crew":
                     entity_id = _upsert_crew(conn, info)
@@ -362,6 +448,7 @@ def ingest_batch(conn, batch, reset=False):
                 else:
                     entity_id = _upsert_appliance(conn, name)
                     appliance_names.add(name)
+                    _record_appliance_status(conn, key, observed_at, entity_id, info)
                 group = entity_updates.setdefault((kind, entity_id), ([], []))
                 group[0].extend(coverage)
                 group[1].extend(positive)

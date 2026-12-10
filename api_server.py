@@ -3,10 +3,7 @@
 
 import logging
 import os
-import shlex
 import sqlite3
-import subprocess
-import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
@@ -26,8 +23,8 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from config import config, ingestion_paused
 from db_store import ensure_admin_user
-from gartan_fetch import fetch_station_feed_html
-from parse_grid import parse_station_feed_html
+from job_runner import MAX_DAYS, OUTCOMES, job_is_active, launch_job, read_job_state
+from read_status import entity_status, readiness
 from time_model import as_utc, merge_intervals, register_time_functions, week_bounds
 from utils import ensure_london, get_now, is_auth_locked
 
@@ -60,10 +57,13 @@ app.config.update(
 @app.before_request
 def require_login():
     # Allow-list static assets and health check
-    if request.path.startswith("/static") or request.path.rstrip("/") == "/health":
+    if request.path.startswith("/static") or request.path.rstrip("/") in (
+        "/health",
+        "/ready",
+    ):
         return
 
-    if request.endpoint in ("login", "static", "health"):
+    if request.endpoint in ("login", "static", "health", "ready"):
         return
 
     if "user_id" not in session:
@@ -343,76 +343,36 @@ def check_rules(available_crew: List[Dict]) -> Dict:
 
 
 def get_current_max_days() -> int:
-    """Determine how many days of data are currently in the database forward from now."""
+    """Return forward calendar days covered by stored snapshots, not positives."""
     try:
+        today = get_now().date()
         with get_db() as conn:
-            c = conn.cursor()
-            c.execute(
-                "SELECT end_time FROM crew_availability ORDER BY utc_epoch(end_time) DESC LIMIT 1"
-            )
-            row = c.fetchone()
-        if not row or not row[0]:
-            return 3  # Default if no data
-
-        max_end_time = row[0]
-        if isinstance(max_end_time, str):
-            max_end_time = datetime.fromisoformat(max_end_time)
-        max_end_time = ensure_london(max_end_time)
-
-        now = get_now()
-        delta = as_utc(max_end_time) - as_utc(now)
-        days = max(1, delta.days)
-        return days
-    except Exception as e:
-        logger.error(f"Error calculating max days: {e}")
+            dates = conn.execute(
+                "SELECT DISTINCT booking_date FROM snapshots WHERE resolution=60"
+            ).fetchall()
+        days = [
+            (datetime.strptime(row[0], "%d/%m/%Y").date() - today).days + 1
+            for row in dates
+        ]
+        return max(3, *days) if days else 3
+    except (sqlite3.Error, TypeError, ValueError):
+        logger.warning("Snapshot horizon unavailable")
         return 3
 
 
 def run_scraper_task(max_days: int):
-    """Run the scraper in a background thread."""
+    """Run the same bounded subprocess as the scheduler."""
     global fetch_state
 
     if ingestion_paused():
-        with fetch_lock:
-            fetch_state = {"in_progress": False, "error": "Ingestion paused"}
-        return
-
-    # Check for authentication lock before starting
-    if is_auth_locked():
-        logger.error("Cannot start background fetch: Authentication lock is active.")
-        with fetch_lock:
-            fetch_state = {
-                "in_progress": False,
-                "error": "Authentication lock active. Check .env and delete lock file.",
-            }
-        return
-
-    try:
-        logger.info(f"Background fetch started for {max_days} days")
-        # Inline the command list and ensure static strings to satisfy security scanners
-        result = subprocess.run(
-            [
-                sys.executable,
-                "run_bot.py",
-                "--max-days",
-                shlex.quote(str(int(max_days))),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        with fetch_lock:
-            if result.returncode == 0:
-                logger.info("Background fetch completed successfully")
-                fetch_state = {"in_progress": False, "error": None}
-            else:
-                logger.error(f"Background fetch failed: {result.stderr}")
-                fetch_state = {"in_progress": False, "error": "Scraper failed"}
-    except Exception:
-        logger.exception("Error in background fetch task")
-        with fetch_lock:
-            fetch_state = {"in_progress": False, "error": "Internal error during fetch"}
+        error = "Ingestion paused"
+    elif is_auth_locked():
+        error = "Authentication lock active"
+    else:
+        code = launch_job(max_days)
+        error = OUTCOMES.get(code, "failed") if code else None
+    with fetch_lock:
+        fetch_state = {"in_progress": False, "error": error}
 
 
 @app.route("/retrieve_more", methods=["POST"])
@@ -422,14 +382,19 @@ def retrieve_more():
     with fetch_lock:
         if ingestion_paused():
             return jsonify({"status": "error", "message": "Ingestion paused"}), 503
-        if fetch_state["in_progress"]:
+        if fetch_state["in_progress"] or job_is_active(DB_PATH):
             return (
                 jsonify({"status": "error", "message": "Fetch already in progress"}),
                 400,
             )
 
         current_days = get_current_max_days()
-        new_max_days = current_days + 7
+        new_max_days = min(current_days + 7, MAX_DAYS)
+        if current_days >= MAX_DAYS:
+            return (
+                jsonify({"status": "error", "message": "Maximum horizon reached"}),
+                400,
+            )
         fetch_state = {"in_progress": True, "error": None}
 
         thread = threading.Thread(target=run_scraper_task, args=(new_max_days,))
@@ -445,7 +410,14 @@ def retrieve_more():
 def fetch_status():
     """Return the current status of the background fetch."""
     with fetch_lock:
-        return jsonify({**fetch_state, "paused": ingestion_paused()})
+        return jsonify(
+            {
+                **fetch_state,
+                "in_progress": fetch_state["in_progress"] or job_is_active(DB_PATH),
+                "paused": ingestion_paused(),
+                "job": read_job_state(DB_PATH),
+            }
+        )
 
 
 # --- Routes ---
@@ -468,91 +440,112 @@ def health():
         return jsonify({"status": "degraded"}), 503
 
 
+@app.route("/ready")
+def ready():
+    """Readiness is separate from liveness; no entity detail is public."""
+    try:
+        with get_db() as conn:
+            conn.execute("BEGIN")
+            state = readiness(conn, get_now())
+        return jsonify({"ready": state["ready"]}), 200 if state["ready"] else 503
+    except Exception:
+        logger.exception("Readiness check failed")
+        return jsonify({"ready": False}), 503
+
+
+def _status_for_display(state):
+    seconds = state["duration_seconds"]
+    state["duration"] = format_hours(int(seconds / 60)) if seconds else None
+    state["end_time_display"] = (
+        ensure_london(datetime.fromisoformat(state["end_time"])).strftime(
+            "%H:%M on %d/%m/%Y"
+        )
+        if state["end_time"]
+        else None
+    )
+    return state
+
+
 @app.route("/")
 def root():
-
     try:
         now = get_now()
-        crew_data = []
         with get_db() as conn:
-            # Join crew with their CURRENT availability (if any)
-            # Use LEFT JOIN to ensure all crew are returned even if off
-            # Static query string with hardcoded role ranks to satisfy security scanners (Bandit B608)
-            rows = conn.execute(
-                """
-                SELECT c.*, ca.end_time
-                FROM crew c
-                LEFT JOIN crew_availability ca ON c.id = ca.crew_id
-                AND utc_epoch(ca.start_time) <= utc_epoch(?) AND utc_epoch(ca.end_time) > utc_epoch(?)
-                ORDER BY
-                    (ca.end_time IS NULL),
-                    CASE c.role
-                        WHEN 'WC' THEN 1
-                        WHEN 'CM' THEN 2
-                        WHEN 'CC' THEN 3
-                        WHEN 'FFC' THEN 4
-                        WHEN 'FFD' THEN 5
-                        WHEN 'FFT' THEN 6
-                        ELSE 99
-                    END,
-                    c.name
-                """,
-                (now, now),
-            ).fetchall()
-
-            available_crew = []
-            for r in rows:
-                avail = _format_avail_info(r, now)
-                member = {**dict(r), **avail}
-                crew_data.append(member)
-                if member["available"]:
-                    available_crew.append(member)
-            rules_res = check_rules(available_crew)
-
-            # Check for authentication lock
-            auth_lock = is_auth_locked()
-            last_scrape_time = None
-            if os.path.exists(config.db_path):
-                mtime = os.path.getmtime(config.db_path)
-                # Use project helper for timezone consistency (creating aware UTC first)
-                ls_dt = ensure_london(datetime.fromtimestamp(mtime, tz=timezone.utc))
-                last_scrape_time = ls_dt.strftime("%H:%M on %d/%m/%Y")
-
-            # Optimized single-query appliance lookup
-            p22p6_base = {"available": False, "duration": None}
-            app_row = conn.execute(
-                """
-                SELECT aa.end_time FROM appliance a
-                JOIN appliance_availability aa ON a.id = aa.appliance_id
-                WHERE a.name = 'P22P6' AND utc_epoch(aa.start_time) <= utc_epoch(?) AND utc_epoch(aa.end_time) > utc_epoch(?)
-                ORDER BY utc_epoch(aa.end_time) DESC LIMIT 1
-                """,
-                (now, now),
+            conn.execute("BEGIN")
+            rows = conn.execute("SELECT * FROM crew ORDER BY name").fetchall()
+            crew_data = [
+                {
+                    **dict(row),
+                    **_status_for_display(entity_status(conn, "crew", row["id"], now)),
+                }
+                for row in rows
+            ]
+            state = readiness(conn, now)
+            appliance = conn.execute(
+                "SELECT id FROM appliance WHERE name='P22P6'"
             ).fetchone()
-
-            if app_row:
-                p22p6_base = _format_avail_info(app_row, now)
-
-            p22p6_avail = p22p6_base["available"] and rules_res["rules_pass"]
-
-            return render_template_string(
-                DASHBOARD_TEMPLATE,
-                crew_data=crew_data,
-                now=now,
-                total_available=len(available_crew),
-                p22p6_avail=p22p6_avail,
-                p22p6_duration=p22p6_base["duration"] if p22p6_avail else None,
-                rules=rules_res["rules"],
-                skill_counts=rules_res["skill_counts"],
-                auth_lock=auth_lock,
-                last_scrape_time=last_scrape_time,
+            appliance_status = (
+                _status_for_display(entity_status(conn, "appliance", appliance[0], now))
+                if appliance
+                else {"freshness": "unknown", "available": None, "duration": None}
             )
-    except Exception as e:
-        logger.error(f"Root error: {e}")
-        return (
-            jsonify({"error": "Internal Server Error", "Dashboard": "Unavailable"}),
-            500,
+        available_crew = [row for row in crew_data if row["available"] is True]
+        # Do not infer an all-clear from partially verified crew.
+        rules_res = check_rules(available_crew) if state["ready"] else None
+        stamp = state["observed_at"]
+        last_scrape_time = (
+            ensure_london(datetime.fromisoformat(stamp)).strftime("%H:%M on %d/%m/%Y")
+            if stamp
+            else None
         )
+        return render_template_string(
+            DASHBOARD_TEMPLATE,
+            crew_data=crew_data,
+            now=now,
+            total_available=len(available_crew) if state["ready"] else None,
+            appliance_status=appliance_status,
+            rules=rules_res["rules"] if rules_res else None,
+            skill_counts=rules_res["skill_counts"] if rules_res else None,
+            auth_lock=is_auth_locked(),
+            last_scrape_time=last_scrape_time,
+            data_state=state["freshness"],
+        )
+    except Exception:
+        logger.exception("Dashboard unavailable")
+        return jsonify({"error": "Dashboard unavailable"}), 500
+
+
+@app.route("/crew/<int:id>/status")
+def crew_status(id):
+    try:
+        with get_db() as conn:
+            conn.execute("BEGIN")
+            if not conn.execute("SELECT 1 FROM crew WHERE id=?", (id,)).fetchone():
+                return jsonify({"error": "Not found"}), 404
+            return jsonify(
+                _status_for_display(entity_status(conn, "crew", id, get_now()))
+            )
+    except Exception:
+        logger.exception("Status unavailable")
+        return jsonify({"error": "DB error"}), 500
+
+
+@app.route("/appliances/<name>/status")
+def appliance_status(name):
+    try:
+        with get_db() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT id FROM appliance WHERE name=?", (name,)
+            ).fetchone()
+            if not row:
+                return jsonify({"error": "Not found"}), 404
+            return jsonify(
+                _status_for_display(entity_status(conn, "appliance", row[0], get_now()))
+            )
+    except Exception:
+        logger.exception("Status unavailable")
+        return jsonify({"error": "DB error"}), 500
 
 
 @app.route("/crew")
@@ -656,26 +649,57 @@ def crew_hrs_rem(id):
         return jsonify({"error": "DB error"}), 500
 
 
+def _legacy_appliance_status(name, now):
+    """Preserve the historic combined estimate, with a consistent rule horizon."""
+    now = as_utc(now)
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        appliance = conn.execute(
+            "SELECT id FROM appliance WHERE name = ?", (name,)
+        ).fetchone()
+        if not appliance:
+            return None
+        rows = conn.execute(
+            "SELECT start_time, end_time FROM appliance_availability WHERE appliance_id=?",
+            (appliance[0],),
+        ).fetchall()
+        current = next(((s, e) for s, e in merge_intervals(rows) if s <= now < e), None)
+        if current is None:
+            return {"available": False, "duration": None}
+        end = current[1]
+        if name == "P22P6":
+            crew = conn.execute(
+                """SELECT c.id, c.role, c.skills, ca.start_time, ca.end_time
+                FROM crew c JOIN crew_availability ca ON c.id=ca.crew_id
+                WHERE utc_epoch(ca.end_time)>utc_epoch(?)
+                  AND utc_epoch(ca.start_time)<utc_epoch(?)""",
+                (now, end),
+            ).fetchall()
+            bounds = {now, end}
+            periods = []
+            for row in crew:
+                start, stop = as_utc(row["start_time"]), as_utc(row["end_time"])
+                bounds.update((max(now, start), min(end, stop)))
+                periods.append((row, start, stop))
+            for point in sorted(bounds)[:-1]:
+                active = {row["id"]: row for row, s, e in periods if s <= point < e}
+                if not check_rules(list(active.values()))["rules_pass"]:
+                    end = point
+                    break
+        seconds = (end - now).total_seconds()
+        return {
+            "available": seconds > 0,
+            "duration": format_hours(int(seconds / 60)),
+        }
+
+
 @app.route("/appliances/<name>/available")
 def app_avail(name):
     try:
-        now = get_now()
-        with get_db() as conn:
-            app = conn.execute(
-                "SELECT id FROM appliance WHERE name = ?", (name,)
-            ).fetchone()
-            if not app:
-                return jsonify({"error": "Not found"}), 404
-            base = get_availability(app["id"], "appliance_availability", now)
-            if name == "P22P6":
-                available_crew = conn.execute(
-                    "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE utc_epoch(start_time) <= utc_epoch(?) AND utc_epoch(end_time) > utc_epoch(?))",
-                    (now, now),
-                ).fetchall()
-                return jsonify(
-                    base["available"] and check_rules(available_crew)["rules_pass"]
-                )
-            return jsonify(base["available"])
+        result = _legacy_appliance_status(name, get_now())
+        if result is None:
+            return jsonify({"error": "Not found"}), 404
+        return jsonify(result["available"])
     except Exception:
         logger.exception("Endpoint error")
         return jsonify({"error": "DB error"}), 500
@@ -684,24 +708,10 @@ def app_avail(name):
 @app.route("/appliances/<name>/duration")
 def app_dur(name):
     try:
-        now = get_now()
-        with get_db() as conn:
-            app = conn.execute(
-                "SELECT id FROM appliance WHERE name = ?", (name,)
-            ).fetchone()
-            if not app:
-                return jsonify({"error": "Not found"}), 404
-            base = get_availability(app["id"], "appliance_availability", now)
-            if name == "P22P6":
-                available_crew = conn.execute(
-                    "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE utc_epoch(start_time) <= utc_epoch(?) AND utc_epoch(end_time) > utc_epoch(?))",
-                    (now, now),
-                ).fetchall()
-                if not (
-                    base["available"] and check_rules(available_crew)["rules_pass"]
-                ):
-                    return jsonify(None)
-            return jsonify(base["duration"])
+        result = _legacy_appliance_status(name, get_now())
+        if result is None:
+            return jsonify({"error": "Not found"}), 404
+        return jsonify(result["duration"])
     except Exception:
         logger.exception("Endpoint error")
         return jsonify({"error": "DB error"}), 500
@@ -709,13 +719,8 @@ def app_dur(name):
 
 @app.route("/station/now")
 def station_now():
-    try:
-        html = fetch_station_feed_html(None)
-        data = parse_station_feed_html(html) if html else None
-        return jsonify(data) if data else (jsonify({"error": "Failed"}), 500)
-    except Exception:
-        logger.exception("Endpoint error")
-        return jsonify({"error": "DB error"}), 500
+    """The old live-feed route never had an authenticated session."""
+    return jsonify({"error": "Deprecated; use stored appliance status endpoints"}), 410
 
 
 # --- Compatibility Helpers for Tests ---
@@ -732,35 +737,12 @@ def get_crew_duration_data(id):
 
 
 def get_appliance_available_data(name):
-    now = get_now()
-    with get_db() as conn:
-        app = conn.execute(
-            "SELECT id FROM appliance WHERE name = ?", (name,)
-        ).fetchone()
-        if not app:
-            return {"error": "Not found"}
-        base = get_availability(app["id"], "appliance_availability", now)
-        if name == "P22P6":
-            available_crew = conn.execute(
-                "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE utc_epoch(start_time) <= utc_epoch(?) AND utc_epoch(end_time) > utc_epoch(?))",
-                (now, now),
-            ).fetchall()
-            return {
-                "available": base["available"]
-                and check_rules(available_crew)["rules_pass"]
-            }
-        return {"available": base["available"]}
+    result = _legacy_appliance_status(name, get_now())
+    return {"available": result["available"]} if result else {"error": "Not found"}
 
 
 def get_appliance_duration_data(name):
-    now = get_now()
-    with get_db() as conn:
-        app = conn.execute(
-            "SELECT id FROM appliance WHERE name = ?", (name,)
-        ).fetchone()
-        if not app:
-            return {"error": "Not found"}
-        return get_availability(app["id"], "appliance_availability", now)
+    return _legacy_appliance_status(name, get_now()) or {"error": "Not found"}
 
 
 def get_crew_hours_this_week_data(id):
@@ -905,7 +887,8 @@ DASHBOARD_TEMPLATE = """
             <div style="display: flex; justify-content: space-between; align-items: center;"><h1>Managing Station: P22</h1><a href="/logout" class="logout-link">Logout</a></div>
             <div class="timestamp-container">
                 <span class="live-indicator" aria-hidden="true"></span>
-                <span class="timestamp">Updated: {{ now.strftime('%H:%M:%S on %d/%m/%Y') }}</span>
+                <span class="timestamp">Viewed: {{ now.strftime('%H:%M:%S on %d/%m/%Y') }}</span>
+                <span class="timestamp">Data: {{ data_state }} — observed {{ last_scrape_time or "unknown" }}</span>
                 <button id="refresh-btn" class="refresh-button" aria-label="Refresh Dashboard" title="Refresh Dashboard">
                     <span class="refresh-icon">🔄</span>
                 </button>
@@ -914,6 +897,8 @@ DASHBOARD_TEMPLATE = """
             <div id="fetch-status-container" class="fetch-status-container"></div>
         </div>
 
+        <p>Stored schedule observations only; not for operational decisions.</p>
+        {% if skill_counts %}
         <div class="summary-stats" role="status" aria-live="polite">
             <div class="stat"><div class="stat-number">{{ total_available }}</div><div class="stat-label">Crew</div></div>
             <div class="stat"><div class="stat-number">{{ skill_counts.TTR }}</div><div class="stat-label">Officer</div></div>
@@ -921,29 +906,35 @@ DASHBOARD_TEMPLATE = """
             <div class="stat"><div class="stat-number">{{ skill_counts.BA }}</div><div class="stat-label">BA</div></div>
         </div>
 
+        {% endif %}
         <div class="appliance-section" role="region" aria-labelledby="appliance-heading">
             <h2 id="appliance-heading">🚒 P22P6 Status</h2>
-            <div class="appliance-status {{ 'operational' if p22p6_avail else 'unavailable' }}" role="status" aria-live="polite">
-                {{ 'OPERATIONAL' if p22p6_avail else 'NOT AVAILABLE' }}
+            <div class="appliance-status" role="status" aria-live="polite">
+                Source observation: {{ appliance_status.freshness }}
+                {% if appliance_status.available is not none %}
+                    — {{ 'AVAILABLE' if appliance_status.available else 'NOT AVAILABLE' }}
+                {% endif %}
             </div>
-            {% if p22p6_duration %}<div class="duration-info">Available for: {{ p22p6_duration }}</div>{% endif %}
-
+            {% if appliance_status.duration %}<div class="duration-info">Verified interval remaining: {{ appliance_status.duration }}</div>{% endif %}
+            {% if rules %}
+            <p>Separate local rule estimate (current instant only)</p>
             <div class="business-rules">
                 <div class="rule {{ 'pass' if rules.total_crew_ok else 'fail' }}">Min Crew (≥4): {{ 'PASS' if rules.total_crew_ok else 'FAIL' }}</div>
                 <div class="rule {{ 'pass' if rules.ttr_present else 'fail' }}">Officer: {{ 'PASS' if rules.ttr_present else 'FAIL' }}</div>
                 <div class="rule {{ 'pass' if rules.lgv_present else 'fail' }}">Driver: {{ 'PASS' if rules.lgv_present else 'FAIL' }}</div>
             </div>
+            {% endif %}
         </div>
 
         <div class="section" role="region" aria-labelledby="crew-heading">
             <h2 id="crew-heading">Individual Crew</h2>
             <div class="grid">
                 {% for crew in crew_data %}
-                <div class="card {{ 'available' if crew.available else 'unavailable' }}">
+                <div class="card {{ 'available' if crew.available is sameas true else ('unavailable' if crew.available is sameas false else '') }}">
                     <div class="crew-name">{{ crew.name }}</div>
                     <div class="crew-details">
                         <strong>Role:</strong> {{ crew.role }} | <strong>Skills:</strong> {{ crew.skills }}<br>
-                        <strong>Status:</strong> {{ 'AVAILABLE' if crew.available else 'OFF' }}<br>
+                        <strong>Status:</strong> {{ crew.freshness }}{% if crew.available is not none %} — {{ 'AVAILABLE' if crew.available else 'OFF' }}{% endif %}<br>
                         {% if crew.available and crew.duration %}<strong>Until:</strong> {{ crew.end_time_display }}<br>{% endif %}
                         <strong>Contract:</strong> {{ crew.contract_hours }}
                     </div>

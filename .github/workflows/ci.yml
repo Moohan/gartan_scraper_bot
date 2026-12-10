@@ -106,7 +106,13 @@ jobs:
           DEFAULT_ADMIN_USER: admin
           DEFAULT_ADMIN_PASS: Admin123!
           FLASK_SECRET_KEY: test_secret_key
-        run: python -m pytest tests/ -v --cov=. --cov-report=xml --cov-report=term
+        run: |
+          # No network namespace access for pytest or its Python subprocesses.
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env PATH="$PATH" HOME="$HOME" DEFAULT_ADMIN_USER="$DEFAULT_ADMIN_USER" \
+            DEFAULT_ADMIN_PASS="$DEFAULT_ADMIN_PASS" FLASK_SECRET_KEY="$FLASK_SECRET_KEY" \
+            GARTAN_USERNAME='' GARTAN_PASSWORD='' \
+            python -m pytest tests/ -v --cov=. --cov-report=xml --cov-report=term
       - name: Upload coverage
         uses: codecov/codecov-action@v7
         with:

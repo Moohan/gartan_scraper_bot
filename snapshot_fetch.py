@@ -42,11 +42,15 @@ class FetchResult:
             self.status in ("fresh", "cached")
             and self.observed == self.requested
             and self.observed_at is not None
+            and self.observed_at.utcoffset() is not None
             and self.html is not None
         )
 
 
 ScopeObserver = Callable[[str], GridScope | None]
+
+# Change only in the approved adapter implementation, not via environment.
+LIVE_SCOPE_VERIFIED = False
 
 
 def observe_schedule_scope(html: str) -> GridScope | None:
@@ -106,6 +110,18 @@ def validate_grid(html: str, scope: GridScope) -> str | None:
         appliances = parsed["appliance_availability"]
         if len(crew) != len(crew_rows) or not appliances:
             return "incomplete-parsed-grid"
+        rules = parsed["skills_data"].get("rules", [])
+        if not rules:
+            return "missing-rule-series"
+        expected = {f"{scope.booking_date} {slot}" for slot in HOURLY_SLOTS}
+        if any(set(row["counts"]) != expected for row in rules):
+            return "incomplete-rule-slots"
+        pairs = {}
+        for row in rules:
+            key = (row["label"], row["occurrence"])
+            pairs.setdefault(key, set()).add(row["metric"])
+        if any(metrics != {"required", "available"} for metrics in pairs.values()):
+            return "unpaired-rule-series"
         entities = [*crew, *appliances.values()]
         if any(len(item["availability"]) != len(HOURLY_SLOTS) for item in entities):
             return "incomplete-parsed-slots"
