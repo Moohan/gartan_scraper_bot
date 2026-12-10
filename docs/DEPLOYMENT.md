@@ -155,3 +155,12 @@ Monday, with elapsed duration calculated in UTC. The source's repeated or
 missing clock-change slot labels have not been verified, so those snapshots
 are rejected rather than guessed. The last good data is preserved. Do not
 enable other resolutions until their source layouts have been verified.
+
+### Rule and appliance diagnostics
+
+Normalised required/available rule counts and appliance slot statuses are
+stored with the snapshot scope and original observation timestamp. Unknown
+values are retained as null, not zero or false. The text status parser is
+provisional pending verification of the approved response. It does not expose
+source identifiers, raw tooltips or personal absence reasons in the API.
+Local rule estimates are not a substitute for the displayed source status.
