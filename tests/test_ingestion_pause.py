@@ -54,7 +54,9 @@ def test_paused_cli_never_authenticates_or_writes(monkeypatch):
 
 def test_paused_api_keeps_reads_available(monkeypatch):
     monkeypatch.setenv("GARTAN_INGESTION_PAUSED", "true")
-    monkeypatch.setattr(api_server, "fetch_state", {"in_progress": False, "error": None})
+    monkeypatch.setattr(
+        api_server, "fetch_state", {"in_progress": False, "error": None}
+    )
     launch = Mock()
     monkeypatch.setattr(api_server.threading, "Thread", launch)
     monkeypatch.setattr(api_server.subprocess, "run", launch)
