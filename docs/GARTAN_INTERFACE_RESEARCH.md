@@ -115,40 +115,54 @@ observations describe the rendered desktop page, not a captured scraper response
   once the relevant source behaviour is verified. None of the code changes
   described here are part of this documentation PR.
 
-## Proposed development sequence
+## Implementation plan
 
-1. **Add synthetic contract tests first.** Build grids from scratch with
-   fictional names, stations and statuses. Cover an authenticated grid,
-   signed-out response, omitted table, missing or unrecognised slot,
-   conflicting semantic and colour cues, duplicate or misaligned rows,
-   multiple appliances, and repeated rules headers. Include a mixed fixture
-   where the existing configured-appliance preference would hide another row.
-2. **Validate scope and freshness before calculating.** Distinguish missing
-   or invalid responses from a valid display of unavailability. Verify date,
-   station and display resolution before accepting a result. Partition cache
-   entries by scope and resolution where needed; preserve last-known-good data
-   with an explicit stale marker rather than replacing it with zeros.
-3. **Harden time handling.** Test midnight boundaries, missing and repeated
-   times, UK daylight-saving changes, and synthetic non-hourly layouts.
-   Match explicit slot labels and lengths rather than assuming the position of
-   a cell identifies its time. Keep locally derived results separate.
-4. **Keep authorised live validation manual and exceptional.** Confirm the
-   service owner's approval and supported interface or account method before
-   any future live check. Keep CI offline and fixture-only. Never use the
-   maintainer's main account for automation, retain browser session material
-   in the repository, or retry rejected sign-ins. Stop on authentication
-   rejection and surface the reason without recording credentials.
-5. **Revisit wider ingestion only after the basic contract is stable.**
-   Reports, logs, admin and mobile were explored for navigation context, not
-   proposed as scraper targets. A supported, approved export or API should be
-   preferred over scraping when one is available.
+Keep this research PR documentation-only. Implement the following as small,
+ordered follow-up PRs. Each PR should add the regression tests for the change
+it makes and leave existing clients and deployments usable.
 
-## Acceptance criteria for a follow-up PR
+| PR | Scope and dependencies | Done when |
+| --- | --- | --- |
+| **1. Validate snapshots and stop silent cache fallback** | Define a typed fetch result with source, requested and observed scope, resolution, timestamps, completeness and failure reason. Resolve cache mode before login; cache-only is offline, and no-cache cannot read the cache. Validate returned scope and expected sections before replacing cached data. Report partial, stale and failed results explicitly. Start with the supported hourly view. | Synthetic fixtures cover a valid hourly grid, a signed-out/wrong-scope response, missing sections and stale cache. Failed or partial results cannot overwrite a last-good snapshot or be reported as a fresh success. The last-good data is still available with its original timestamp. |
+| **2. Make SQLite refresh and rebuild non-destructive** | Build on PR 1. Add explicit per-entity coverage and transaction boundaries. Replace only verified coverage, splitting old blocks at boundaries; preserve uncovered dates and omitted entities. Stage and validate rebuilds before activating them. Preserve the users table. | Tests cover a missing middle day, either tail of a crossing block, omitted rows, an injected rollback and a failed full rebuild with existing users. Test migration on an existing synthetic database, not just a clean one. Document how to back up and restore before enabling writes. |
+| **3. Apply one time model throughout** | Build on PR 2. Use explicit half-open UTC intervals for parsing, storage, current status and duration. Keep local time for display and weekly grouping. Never bridge a gap or assume the final slot is 15 minutes. Keep non-hourly support off until the alternative layout is verified. | A one-hour slot is one hour; future-only and expired intervals are not current; an unknown gap is not extended. Tests cover midnight, UK clock changes, Monday boundaries and synthetic non-hourly intervals. |
+| **4. Carry rule and appliance data through the pipeline** | Build on PRs 2–3. Parse section boundaries, all appliance rows and separate required/available rule series. Preserve nulls and provenance. Prefer confirmed semantic appliance status over colour when both are present in a supported response. Keep displayed status and locally derived estimates separate. Store only fields needed for correctness. | Synthetic grids cover repeated headers, blank continuation labels, offset columns, unknown slots and multiple appliances. Rules survive parser → runner → storage. A local eligibility change partway through a displayed interval does not overstate the derived duration. |
+| **5. Fix the API, dashboard and readiness checks** | Build on PRs 1–4. Serve existing validated snapshots, not upstream fetches inside HTTP handlers. Repair or explicitly deprecate `/station/now`; align dashboard and API horizon calculations. Publish explicit fresh/stale/unknown results and use the last successful validated fetch for readiness. Document the actual built-in routes and legacy client behaviour before introducing a versioned contract. | Real Flask route tests exercise fresh, stale, unknown and missing snapshots and check exact response shapes. The dashboard and API report consistent durations and distinguish unknown from a genuine negative. Liveness does not imply current data. |
+| **6. Make ingestion predictable to operate** | Build on PRs 1–2; can run in parallel with PRs 3–5 where files do not overlap. Route manual refresh and scheduler through one bounded job and a shared lock or lease. Emit a durable outcome with sanitised diagnostics; consolidate duplicate helpers and audit obsolete scripts and fixture provenance. | Concurrent refresh attempts cannot start duplicate upstream work. CI tests contention and representative failures offline. The runbook covers backups, restoring the last good state, disabling ingestion and recognising stale results. |
 
-- Ordinary CI runs without credentials, production data or a live request.
-- Missing, malformed or stale input cannot appear as fresh availability.
-- Fixtures prove stable results for the supported hourly view and do not
-  invent meanings for unknown codes.
-- Published logs and fixtures contain no production identifiers or data.
-- A runbook identifies what changed, what is unverified and how to stop live
-  access immediately if it is ever separately authorised.
+### Verify before expanding scope
+
+- **Crew identity and mutable metadata:** merge only after a stable,
+  authorised source key and its scope are verified. Keep it internal; prove
+  same-name rows stay separate and role or skill changes take effect on the
+  right date. Until then, do not claim reliable reconciliation across views.
+- **Contract hours and weekly statistics:** confirm the component labels,
+  units and accounting period against vendor documentation or a supported
+  report before calculating any balance. A scheduled-availability hour is
+  not necessarily a credited hour.
+- **30- and 15-minute views:** first verify the rendered grid and what the
+  approved integration actually receives, then add fixtures and enable each
+  resolution explicitly. The attempted switch here was not conclusive.
+- **Logs, reports, patterns and Week View:** no new ingestion by default.
+  Revisit only for a concrete need and confirmed authorisation; prefer a
+  supported export or API. No personal absence reasons, real identifiers,
+  production fixtures or session material in the repository or CI.
+
+### Review, rollout and rollback gates
+
+1. **Before each merge:** run credential-free CI with network access to Gartan
+   disabled. Review the diff, check the new regression tests cover the
+   reported failure, and resolve CI and review feedback before starting the
+   next dependent PR. Neither a green test nor this research approves live use.
+2. **Before any deployment:** verify migrations on a disposable synthetic
+   copy, take a recoverable backup of the existing data, and exercise rollback.
+   Keep ingestion disabled on an initial deploy until the new read paths and
+   readiness behaviour have been checked. If a check fails, stop the worker,
+   preserve the last good snapshot and roll back from the verified backup
+   where required; do not reset or trigger a rescrape to recover.
+3. **Before any live validation:** obtain separate service-owner approval for
+   the supported interface, dedicated identity and scope. Never automate
+   against the maintainer’s main account, even if credentials are present;
+   do not add live credentials to GitHub Actions. Stop on rejected sign-in
+   rather than retrying. Keep CI and ordinary review offline, and keep
+   Docker publishing and deployment out of these PRs.
