@@ -127,6 +127,22 @@ docker compose pull && docker compose up -d
 docker compose down
 ```
 
+### Back up and rebuild availability
+
+Keep ingestion paused while preparing a backup. Stop the old container before
+changing its database; use SQLite's backup operation (or copy the database and
+its journal/WAL only while the application is stopped). Verify the backup with
+`PRAGMA integrity_check;` on a separate copy and retain it outside the live
+volume. To restore, stop services, restore the verified backup and start with
+ingestion paused. Do not run a fresh scrape to recover a failed migration.
+
+The availability rebuild validates the full requested batch before replacing
+availability within one transaction. It preserves the application users table.
+A failed fetch or transaction leaves existing availability intact. Existing
+legacy rows are retained on schema migration but do not acquire verified
+coverage simply because the schema was migrated. Do not enable ingestion until
+scope verification and the remaining rollout gates are satisfied.
+
 ### Migration Note
 
 If you are migrating from an older configuration (with `deploy/pi-docker-compose.yml` or `docker-compose.prod.yml`), those files have been removed. The unified `docker-compose.yml` now relies on `.env` overrides to handle custom paths and production-ready images. Set `DOCKER_IMAGE` to a specific published tag you have verified and approved, then run `docker compose up -d`.
