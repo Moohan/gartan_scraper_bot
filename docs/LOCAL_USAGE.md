@@ -34,7 +34,7 @@ This guide is intended for users who want to run the Gartan Scraper Bot on their
 
 ## Automated tests vs live use
 
-The pytest suite runs without connecting to Gartan; tests use fixtures or stub the login. Do not add Gartan credentials to the ordinary CI workflow, commit a `.env` file, or put real Gartan downloads in test fixtures or CI artifacts.
+The pytest suite uses synthetic fixtures or stubbed login. CI runs tests with network access disabled and empty upstream credentials. Use the same isolated environment for local testing. Do not add Gartan credentials to the ordinary CI workflow, commit a `.env` file, or put real Gartan downloads in test fixtures or CI artifacts.
 
 Never run automated tests or the bot with a primary Gartan account. Only run against the real service on an approved private host with a separately authorised automation account. Enter credentials directly in that host's local `.env` and keep its logs, cache and database private.
 
@@ -55,7 +55,7 @@ python run_bot.py
 This will fetch the latest 7 days of data (using cached files if available and fresh) and populate the SQLite database `gartan_availability.db`.
 
 **2. Fresh Start (Clear DB and Rescrape)**:
-If you want to ensure your local database represents the absolute latest source of truth without any cached data corruption:
+Only after approved source validation and a recoverable backup, rebuild availability transactionally from a complete verified network batch (application users are preserved):
 
 ```bash
 python run_bot.py --fresh-start --max-days 7

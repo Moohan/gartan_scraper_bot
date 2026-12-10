@@ -3,10 +3,7 @@
 
 import logging
 import os
-import shlex
 import sqlite3
-import subprocess
-import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
@@ -26,6 +23,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from config import config, ingestion_paused
 from db_store import ensure_admin_user
+from job_runner import MAX_DAYS, OUTCOMES, job_is_active, launch_job, read_job_state
 from read_status import entity_status, readiness
 from time_model import as_utc, merge_intervals, register_time_functions, week_bounds
 from utils import ensure_london, get_now, is_auth_locked
@@ -345,76 +343,36 @@ def check_rules(available_crew: List[Dict]) -> Dict:
 
 
 def get_current_max_days() -> int:
-    """Determine how many days of data are currently in the database forward from now."""
+    """Return forward calendar days covered by stored snapshots, not positives."""
     try:
+        today = get_now().date()
         with get_db() as conn:
-            c = conn.cursor()
-            c.execute(
-                "SELECT end_time FROM crew_availability ORDER BY utc_epoch(end_time) DESC LIMIT 1"
-            )
-            row = c.fetchone()
-        if not row or not row[0]:
-            return 3  # Default if no data
-
-        max_end_time = row[0]
-        if isinstance(max_end_time, str):
-            max_end_time = datetime.fromisoformat(max_end_time)
-        max_end_time = ensure_london(max_end_time)
-
-        now = get_now()
-        delta = as_utc(max_end_time) - as_utc(now)
-        days = max(1, delta.days)
-        return days
-    except Exception as e:
-        logger.error(f"Error calculating max days: {e}")
+            dates = conn.execute(
+                "SELECT DISTINCT booking_date FROM snapshots WHERE resolution=60"
+            ).fetchall()
+        days = [
+            (datetime.strptime(row[0], "%d/%m/%Y").date() - today).days + 1
+            for row in dates
+        ]
+        return max(3, *days) if days else 3
+    except (sqlite3.Error, TypeError, ValueError):
+        logger.warning("Snapshot horizon unavailable")
         return 3
 
 
 def run_scraper_task(max_days: int):
-    """Run the scraper in a background thread."""
+    """Run the same bounded subprocess as the scheduler."""
     global fetch_state
 
     if ingestion_paused():
-        with fetch_lock:
-            fetch_state = {"in_progress": False, "error": "Ingestion paused"}
-        return
-
-    # Check for authentication lock before starting
-    if is_auth_locked():
-        logger.error("Cannot start background fetch: Authentication lock is active.")
-        with fetch_lock:
-            fetch_state = {
-                "in_progress": False,
-                "error": "Authentication lock active. Check .env and delete lock file.",
-            }
-        return
-
-    try:
-        logger.info(f"Background fetch started for {max_days} days")
-        # Inline the command list and ensure static strings to satisfy security scanners
-        result = subprocess.run(
-            [
-                sys.executable,
-                "run_bot.py",
-                "--max-days",
-                shlex.quote(str(int(max_days))),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        with fetch_lock:
-            if result.returncode == 0:
-                logger.info("Background fetch completed successfully")
-                fetch_state = {"in_progress": False, "error": None}
-            else:
-                logger.error(f"Background fetch failed: {result.stderr}")
-                fetch_state = {"in_progress": False, "error": "Scraper failed"}
-    except Exception:
-        logger.exception("Error in background fetch task")
-        with fetch_lock:
-            fetch_state = {"in_progress": False, "error": "Internal error during fetch"}
+        error = "Ingestion paused"
+    elif is_auth_locked():
+        error = "Authentication lock active"
+    else:
+        code = launch_job(max_days)
+        error = OUTCOMES.get(code, "failed") if code else None
+    with fetch_lock:
+        fetch_state = {"in_progress": False, "error": error}
 
 
 @app.route("/retrieve_more", methods=["POST"])
@@ -424,14 +382,19 @@ def retrieve_more():
     with fetch_lock:
         if ingestion_paused():
             return jsonify({"status": "error", "message": "Ingestion paused"}), 503
-        if fetch_state["in_progress"]:
+        if fetch_state["in_progress"] or job_is_active(DB_PATH):
             return (
                 jsonify({"status": "error", "message": "Fetch already in progress"}),
                 400,
             )
 
         current_days = get_current_max_days()
-        new_max_days = current_days + 7
+        new_max_days = min(current_days + 7, MAX_DAYS)
+        if current_days >= MAX_DAYS:
+            return (
+                jsonify({"status": "error", "message": "Maximum horizon reached"}),
+                400,
+            )
         fetch_state = {"in_progress": True, "error": None}
 
         thread = threading.Thread(target=run_scraper_task, args=(new_max_days,))
@@ -447,7 +410,14 @@ def retrieve_more():
 def fetch_status():
     """Return the current status of the background fetch."""
     with fetch_lock:
-        return jsonify({**fetch_state, "paused": ingestion_paused()})
+        return jsonify(
+            {
+                **fetch_state,
+                "in_progress": fetch_state["in_progress"] or job_is_active(DB_PATH),
+                "paused": ingestion_paused(),
+                "job": read_job_state(DB_PATH),
+            }
+        )
 
 
 # --- Routes ---
@@ -475,6 +445,7 @@ def ready():
     """Readiness is separate from liveness; no entity detail is public."""
     try:
         with get_db() as conn:
+            conn.execute("BEGIN")
             state = readiness(conn, get_now())
         return jsonify({"ready": state["ready"]}), 200 if state["ready"] else 503
     except Exception:
@@ -500,6 +471,7 @@ def root():
     try:
         now = get_now()
         with get_db() as conn:
+            conn.execute("BEGIN")
             rows = conn.execute("SELECT * FROM crew ORDER BY name").fetchall()
             crew_data = [
                 {
@@ -547,6 +519,7 @@ def root():
 def crew_status(id):
     try:
         with get_db() as conn:
+            conn.execute("BEGIN")
             if not conn.execute("SELECT 1 FROM crew WHERE id=?", (id,)).fetchone():
                 return jsonify({"error": "Not found"}), 404
             return jsonify(
@@ -561,6 +534,7 @@ def crew_status(id):
 def appliance_status(name):
     try:
         with get_db() as conn:
+            conn.execute("BEGIN")
             row = conn.execute(
                 "SELECT id FROM appliance WHERE name=?", (name,)
             ).fetchone()
@@ -679,6 +653,7 @@ def _legacy_appliance_status(name, now):
     """Preserve the historic combined estimate, with a consistent rule horizon."""
     now = as_utc(now)
     with get_db() as conn:
+        conn.execute("BEGIN")
         appliance = conn.execute(
             "SELECT id FROM appliance WHERE name = ?", (name,)
         ).fetchone()
