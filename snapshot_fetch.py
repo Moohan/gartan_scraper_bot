@@ -13,6 +13,7 @@ from typing import Callable, Literal
 from bs4 import BeautifulSoup
 
 from parse_grid import parse_grid_html
+from time_model import slot_start
 
 HOURLY_SLOTS = tuple(f"{hour:02d}00" for hour in range(24))
 
@@ -41,11 +42,15 @@ class FetchResult:
             self.status in ("fresh", "cached")
             and self.observed == self.requested
             and self.observed_at is not None
+            and self.observed_at.utcoffset() is not None
             and self.html is not None
         )
 
 
 ScopeObserver = Callable[[str], GridScope | None]
+
+# Change only in the approved adapter implementation, not via environment.
+LIVE_SCOPE_VERIFIED = False
 
 
 def observe_schedule_scope(html: str) -> GridScope | None:
@@ -61,6 +66,12 @@ def validate_grid(html: str, scope: GridScope) -> str | None:
     """Return a sanitised reason when the supported hourly grid is incomplete."""
     if scope.resolution != 60:
         return "unsupported-resolution"
+    try:
+        for slot in HOURLY_SLOTS:
+            slot_start(f"{scope.booking_date} {slot}")
+    except ValueError:
+        # The source's clock-change layout has not been verified.
+        return "unverified-clock-change-layout"
     soup = BeautifulSoup(html, "html.parser")
     table = soup.find("table", id="gridAvail")
     if table is None:
@@ -99,6 +110,18 @@ def validate_grid(html: str, scope: GridScope) -> str | None:
         appliances = parsed["appliance_availability"]
         if len(crew) != len(crew_rows) or not appliances:
             return "incomplete-parsed-grid"
+        rules = parsed["skills_data"].get("rules", [])
+        if not rules:
+            return "missing-rule-series"
+        expected = {f"{scope.booking_date} {slot}" for slot in HOURLY_SLOTS}
+        if any(set(row["counts"]) != expected for row in rules):
+            return "incomplete-rule-slots"
+        pairs = {}
+        for row in rules:
+            key = (row["label"], row["occurrence"])
+            pairs.setdefault(key, set()).add(row["metric"])
+        if any(metrics != {"required", "available"} for metrics in pairs.values()):
+            return "unpaired-rule-series"
         entities = [*crew, *appliances.values()]
         if any(len(item["availability"]) != len(HOURLY_SLOTS) for item in entities):
             return "incomplete-parsed-slots"

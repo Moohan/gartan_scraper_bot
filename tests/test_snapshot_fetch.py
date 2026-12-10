@@ -29,7 +29,10 @@ def grid():
         "<tr><td>Appliances</td></tr>"
         f"<tr><td>Hour</td>{hours}</tr>"
         f"<tr><td>Example Appliance</td>{slots}</tr></table>"
-        "<table><tr><td>Rules</td></tr></table>"
+        "<table><tr><td>Rules</td></tr>"
+        f"<tr><td>Hour</td>{hours}</tr>"
+        f"<tr><td>Example Skill</td><td>Required</td>{'<td>1</td>' * 24}</tr>"
+        f"<tr><td></td><td>Available</td>{'<td>0</td>' * 24}</tr></table>"
     )
 
 

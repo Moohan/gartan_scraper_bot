@@ -30,7 +30,7 @@ def test_paused_scheduler_never_launches(monkeypatch):
     health = Mock(return_value=False)
     launch = Mock()
     monkeypatch.setattr(scheduler, "check_database_health", health)
-    monkeypatch.setattr(scheduler.subprocess, "run", launch)
+    monkeypatch.setattr(scheduler, "launch_job", launch)
     scheduler.initial_data_check()
     scheduler.scheduled_scrape()
     assert scheduler.run_scraper(14) is False
@@ -59,7 +59,7 @@ def test_paused_api_keeps_reads_available(monkeypatch):
     )
     launch = Mock()
     monkeypatch.setattr(api_server.threading, "Thread", launch)
-    monkeypatch.setattr(api_server.subprocess, "run", launch)
+    monkeypatch.setattr(api_server, "launch_job", launch)
     with api_server.app.test_client() as client:
         with client.session_transaction() as session:
             session["user_id"] = 1

@@ -183,3 +183,13 @@ exercise matching, mismatched and unknown scope. Keep ingestion paused until
 the real adapter is verified; existing stored data remains available. Legacy
 date-only cache files are not treated as verified snapshots. A failed or
 partial batch exits unsuccessfully without opening the database for writes.
+
+### Consolidated implementation review
+
+The unverified source adapter now also blocks live network entry points before
+sign-in or collection. This is a code gate, not an environment override; an
+approved adapter implementation and independent scope evidence are needed
+before it can be lifted. The pause control remains a separate deployment gate.
+Structured status reads hold a SQLite read transaction across related queries.
+The remaining source-dependent questions above are deliberately not treated as
+resolved by offline CI.
