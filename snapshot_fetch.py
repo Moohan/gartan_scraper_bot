@@ -42,11 +42,15 @@ class FetchResult:
             self.status in ("fresh", "cached")
             and self.observed == self.requested
             and self.observed_at is not None
+            and self.observed_at.utcoffset() is not None
             and self.html is not None
         )
 
 
 ScopeObserver = Callable[[str], GridScope | None]
+
+# Change only in the approved adapter implementation, not via environment.
+LIVE_SCOPE_VERIFIED = False
 
 
 def observe_schedule_scope(html: str) -> GridScope | None:
