@@ -288,8 +288,7 @@ def _stage_batch(batch, reset):
                 row["metric"] not in ("required", "available")
                 or set(row["counts"]) != expected
                 or any(
-                    value is not None
-                    and (type(value) is not int or value < 0)
+                    value is not None and (type(value) is not int or value < 0)
                     for value in row["counts"].values()
                 )
             ):

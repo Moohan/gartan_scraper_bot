@@ -64,10 +64,13 @@ def test_rule_and_appliance_status_survive_storage(tmp_path):
     try:
         ingest_batch(conn, [(snapshot, parse_grid_html(html, DATE))])
         assert conn.execute("SELECT COUNT(*) FROM rule_slot_counts").fetchone()[0] == 96
-        assert conn.execute(
-            "SELECT count FROM rule_slot_counts WHERE metric='available' "
-            "AND occurrence=0 ORDER BY start_time LIMIT 1"
-        ).fetchone()[0] is None
+        assert (
+            conn.execute(
+                "SELECT count FROM rule_slot_counts WHERE metric='available' "
+                "AND occurrence=0 ORDER BY start_time LIMIT 1"
+            ).fetchone()[0]
+            is None
+        )
         values = conn.execute(
             "SELECT available, provenance FROM appliance_slot_status "
             "WHERE appliance_id=1 ORDER BY start_time LIMIT 3"
