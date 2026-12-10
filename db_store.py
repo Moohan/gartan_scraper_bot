@@ -1,12 +1,16 @@
 """Database storage functions for Gartan Scraper Bot."""
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from config import config
 from snapshot_fetch import HOURLY_SLOTS
-from utils import ensure_london, parse_uk_datetime
+from time_model import as_utc as _utc
+from time_model import merge_intervals as _merge_intervals
+from time_model import slot_intervals as _slot_intervals
+from time_model import slot_start
+from utils import ensure_london
 
 # Configure sqlite3 datetime adapters for Python 3.12+ compatibility
 sqlite3.register_adapter(datetime, lambda dt: dt.isoformat())
@@ -94,6 +98,27 @@ CREATE TABLE IF NOT EXISTS entity_coverage (
 );
 """
 
+RULE_COUNTS_TABLE = """
+CREATE TABLE IF NOT EXISTS rule_slot_counts (
+    source TEXT NOT NULL, station TEXT NOT NULL, booking_date TEXT NOT NULL,
+    resolution INTEGER NOT NULL, label TEXT NOT NULL, occurrence INTEGER NOT NULL,
+    metric TEXT NOT NULL CHECK(metric IN ('required', 'available')),
+    start_time DATETIME NOT NULL, count INTEGER, observed_at TEXT NOT NULL,
+    PRIMARY KEY(source, station, booking_date, resolution, label, occurrence,
+                metric, start_time)
+);
+"""
+
+APPLIANCE_STATUS_TABLE = """
+CREATE TABLE IF NOT EXISTS appliance_slot_status (
+    source TEXT NOT NULL, station TEXT NOT NULL, booking_date TEXT NOT NULL,
+    resolution INTEGER NOT NULL, appliance_id INTEGER NOT NULL,
+    start_time DATETIME NOT NULL, available INTEGER, provenance TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(source, station, booking_date, resolution, appliance_id, start_time)
+);
+"""
+
 ENTITY_TABLES = {
     "crew": ("crew_availability", "crew_id"),
     "appliance": ("appliance_availability", "appliance_id"),
@@ -114,6 +139,8 @@ def init_db(db_path: str = DB_PATH, reset: bool = False):
     c.execute(USERS_TABLE)
     c.execute(SNAPSHOT_TABLE)
     c.execute(COVERAGE_TABLE)
+    c.execute(RULE_COUNTS_TABLE)
+    c.execute(APPLIANCE_STATUS_TABLE)
     # Idempotent indexes to prevent duplicate block inserts
     c.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_crew_block ON crew_availability(crew_id,start_time,end_time)"
@@ -135,118 +162,11 @@ def init_db(db_path: str = DB_PATH, reset: bool = False):
 
 
 def _convert_slots_to_blocks(
-    availability: Dict[str, bool],
+    availability: Dict[str, bool], resolution: int = 60
 ) -> List[Dict[str, datetime]]:
-    """Converts a dictionary of slots into a list of continuous availability blocks.
-
-    Dynamically detects the resolution (e.g. 15m or 60m) and correctly handles
-    time gaps between blocks.
-    """
-    from logging_config import get_logger
-
-    logger = get_logger()
-
-    if not availability:
-        return []
-
-    # Sort availability by timestamp
-    sorted_slots = sorted(
-        [
-            (parse_uk_datetime(slot), is_available)
-            for slot, is_available in availability.items()
-        ]
-    )
-
-    # 1. Determine Resolution (default to 60m if not detectable, as seen in Gartan)
-    resolution = timedelta(minutes=60)
-    if len(sorted_slots) > 1:
-        # Find the most common difference between adjacent slots
-        diffs = []
-        for i in range(len(sorted_slots) - 1):
-            diff = sorted_slots[i + 1][0] - sorted_slots[i][0]
-            if diff > timedelta(0):
-                diffs.append(diff)
-
-        if diffs:
-            # Simple heuristic: use the minimum positive difference as the resolution
-            resolution = min(diffs)
-            logger.debug(f"Detected slot resolution: {resolution}")
-
-    blocks = []
-    in_block = False
-    block_start = None
-    prev_slot_time = None
-
-    for i, (slot_time, is_available) in enumerate(sorted_slots):
-        if is_available:
-            if not in_block:
-                # Start new block
-                in_block = True
-                block_start = slot_time
-            else:
-                # Already in a block, check for gaps
-                if prev_slot_time and (slot_time - prev_slot_time) > resolution:
-                    # Gap detected! Close previous block and start new one
-                    blocks.append(
-                        {
-                            "start_time": block_start,
-                            "end_time": prev_slot_time + resolution,
-                        }
-                    )
-                    block_start = slot_time
-        else:
-            if in_block:
-                # Available -> Unavailable transition. Close block at the current unavailable slot.
-                blocks.append({"start_time": block_start, "end_time": slot_time})
-                in_block = False
-                block_start = None
-
-        prev_slot_time = slot_time
-
-    # Close the last block if still open
-    if in_block and block_start and prev_slot_time:
-        blocks.append(
-            {"start_time": block_start, "end_time": prev_slot_time + resolution}
-        )
-
-    logger.debug(
-        f"Converted {len(availability)} slots into {len(blocks)} blocks using {resolution} resolution."
-    )
-    return blocks
-
-
-def _utc(value: datetime) -> datetime:
-    return ensure_london(value).astimezone(timezone.utc)
-
-
-def _merge_intervals(intervals):
-    merged = []
-    for start, end in sorted(intervals):
-        if start >= end:
-            raise ValueError("Invalid interval")
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
-        else:
-            merged.append((start, end))
-    return merged
-
-
-def _slot_intervals(availability, resolution=60):
-    """Exact coverage of observed slots and its positive subset."""
-    coverage = []
-    positive = []
-    for slot, available in availability.items():
-        if available is None:
-            continue
-        if not isinstance(available, bool):
-            raise ValueError("Availability must be a boolean or unknown")
-        start = _utc(parse_uk_datetime(slot))
-        end = start + timedelta(minutes=resolution)
-        interval = (start, end)
-        coverage.append(interval)
-        if available:
-            positive.append(interval)
-    return _merge_intervals(coverage), _merge_intervals(positive)
+    """Legacy helper using the same explicit slot model as ingestion."""
+    _, positive = _slot_intervals(availability, resolution)
+    return [{"start_time": start, "end_time": end} for start, end in positive]
 
 
 def _subtract(interval, coverage):
@@ -295,7 +215,7 @@ def _replace_entity(conn, kind, entity_id, coverage, positive):
     for start, end in sorted(desired - existing):
         conn.execute(
             f"INSERT INTO {table} ({id_column}, start_time, end_time) VALUES (?, ?, ?)",
-            (entity_id, ensure_london(start), ensure_london(end)),
+            (entity_id, start, end),
         )
 
 
@@ -362,7 +282,18 @@ def _stage_batch(batch, reset):
                 raise ValueError("Rebuild cannot replace unknown slots")
             coverage, positive = _slot_intervals(availability, scope.resolution)
             entities.append((kind, name, info, coverage, positive))
-        staged.append((snapshot, entities))
+        rules = grid.get("skills_data", {}).get("rules", [])
+        for row in rules:
+            if (
+                row["metric"] not in ("required", "available")
+                or set(row["counts"]) != expected
+                or any(
+                    value is not None and (type(value) is not int or value < 0)
+                    for value in row["counts"].values()
+                )
+            ):
+                raise ValueError("Invalid rule series")
+        staged.append((snapshot, entities, rules))
     if len(station_sources) != 1:
         raise ValueError("The existing database supports only one station/source")
     return staged, next(iter(station_sources))
@@ -421,11 +352,59 @@ def _replace_coverage(conn, kind, entity_id, key, observed_at, coverage):
     conn.executemany(
         "INSERT INTO entity_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
-            (*entity_key, ensure_london(start), ensure_london(end), timestamp)
+            (*entity_key, start, end, timestamp)
             for start, end, timestamp in [
                 *remaining,
                 *((start, end, observed_at) for start, end in coverage),
             ]
+        ],
+    )
+
+
+def _record_rule_counts(conn, key, observed_at, rules):
+    """Store only normalised counts; no raw HTML or individual absence reasons."""
+    conn.execute(
+        """DELETE FROM rule_slot_counts
+        WHERE source=? AND station=? AND booking_date=? AND resolution=?""",
+        key,
+    )
+    conn.executemany(
+        "INSERT INTO rule_slot_counts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                *key,
+                row["label"],
+                row["occurrence"],
+                row["metric"],
+                slot_start(slot),
+                count,
+                observed_at,
+            )
+            for row in rules
+            for slot, count in row["counts"].items()
+        ],
+    )
+
+
+def _record_appliance_status(conn, key, observed_at, entity_id, info):
+    conn.execute(
+        """DELETE FROM appliance_slot_status
+        WHERE source=? AND station=? AND booking_date=? AND resolution=?
+            AND appliance_id=?""",
+        (*key, entity_id),
+    )
+    conn.executemany(
+        "INSERT INTO appliance_slot_status VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                *key,
+                entity_id,
+                slot_start(slot),
+                value,
+                info.get("provenance", {}).get(slot, "unknown"),
+                observed_at,
+            )
+            for slot, value in info["availability"].items()
         ],
     )
 
@@ -449,6 +428,8 @@ def ingest_batch(conn, batch, reset=False):
         if reset:
             for table in (
                 "entity_coverage",
+                "rule_slot_counts",
+                "appliance_slot_status",
                 "snapshots",
                 "crew_availability",
                 "appliance_availability",
@@ -457,8 +438,9 @@ def ingest_batch(conn, batch, reset=False):
             ):
                 conn.execute(f"DELETE FROM {table}")
         entity_updates = {}
-        for snapshot, entities in staged:
+        for snapshot, entities, rules in staged:
             key, observed_at = _record_snapshot(conn, snapshot)
+            _record_rule_counts(conn, key, observed_at, rules)
             for kind, name, info, coverage, positive in entities:
                 if kind == "crew":
                     entity_id = _upsert_crew(conn, info)
@@ -466,6 +448,7 @@ def ingest_batch(conn, batch, reset=False):
                 else:
                     entity_id = _upsert_appliance(conn, name)
                     appliance_names.add(name)
+                    _record_appliance_status(conn, key, observed_at, entity_id, info)
                 group = entity_updates.setdefault((kind, entity_id), ([], []))
                 group[0].extend(coverage)
                 group[1].extend(positive)

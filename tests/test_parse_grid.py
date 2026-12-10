@@ -110,7 +110,7 @@ def test_aggregate_appliance_availability(appliance_lists, expected_appliances):
 
 
 def test_parse_grid_html_invalid_slot_data():
-    """Verifies that a slot with unrecognized data is parsed as not available."""
+    """Unrecognised slots are unknown, not verified negatives."""
     html = """
     <table id='gridAvail'>
       <tr class='gridheader'><td>Role</td><td>Name</td><td>Skill</td><td>0800</td></tr>
@@ -119,9 +119,9 @@ def test_parse_grid_html_invalid_slot_data():
     """
     result = parse_grid_html(html, "2025-08-05")
     crew_list = result["crew_availability"]
-    # Should handle invalid slot data gracefully, defaulting to False.
+    # Should handle invalid slot data gracefully, retaining unknown.
     assert "2025-08-05 0800" in crew_list[0]["availability"]
-    assert crew_list[0]["availability"]["2025-08-05 0800"] is False
+    assert crew_list[0]["availability"]["2025-08-05 0800"] is None
 
 
 def test_parse_grid_html_missing_columns():
@@ -204,7 +204,7 @@ def test_parse_grid_html_empty_input():
 
 def test_parse_grid_html_missing_data_comment_attribute():
     """
-    Verifies that a slot missing the 'data-comment' attribute is parsed as not available.
+    Verifies that a slot missing the 'data-comment' attribute remains unknown.
     """
     html = """
     <table id='gridAvail'>
@@ -217,4 +217,4 @@ def test_parse_grid_html_missing_data_comment_attribute():
     assert len(crew_list) == 1
     availability = crew_list[0]["availability"]
     assert "2025-08-05 0800" in availability
-    assert availability["2025-08-05 0800"] is False
+    assert availability["2025-08-05 0800"] is None
