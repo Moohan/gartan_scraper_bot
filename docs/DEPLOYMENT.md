@@ -95,10 +95,10 @@ curl http://localhost:5000/health
 
 *(Should return `{"status": "healthy", "database": "connected"}`)*
 
-Check that the crew data is being served correctly:
+Check readiness separately (HTTP 503 is expected if no verified fresh snapshot is available):
 
 ```bash
-curl http://localhost:5000/v1/crew
+curl http://localhost:5000/ready
 ```
 
 ## 4. Container Management

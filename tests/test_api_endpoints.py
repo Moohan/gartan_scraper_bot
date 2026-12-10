@@ -14,6 +14,7 @@ sys.path.insert(0, ".")
 # flake8: noqa: E402
 import api_server
 from api_server import app
+from db_store import init_db
 
 
 class TestAPIEndpoints:
@@ -26,26 +27,8 @@ class TestAPIEndpoints:
         os.close(fd)
         api_server.DB_PATH = self.temp_path
 
-        # Create test database schema
-        conn = sqlite3.connect(self.temp_path)
-        c = conn.cursor()
-
-        c.execute(
-            "CREATE TABLE crew (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, role TEXT, skills TEXT, contract_hours TEXT)"
-        )
-        c.execute(
-            "CREATE TABLE crew_availability (id INTEGER PRIMARY KEY AUTOINCREMENT, crew_id INTEGER NOT NULL, start_time DATETIME NOT NULL, end_time DATETIME NOT NULL)"
-        )
-        c.execute(
-            "CREATE TABLE appliance (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE)"
-        )
-        c.execute(
-            "CREATE TABLE appliance_availability (id INTEGER PRIMARY KEY AUTOINCREMENT, appliance_id INTEGER NOT NULL, start_time DATETIME NOT NULL, end_time DATETIME NOT NULL)"
-        )
-        c.execute(
-            "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, must_change_password INTEGER DEFAULT 1)"
-        )
-        conn.commit()
+        # Use the actual application schema, including snapshot metadata.
+        conn = init_db(self.temp_path)
         conn.close()
 
         # Set up Flask test client
@@ -148,6 +131,7 @@ class TestAPIEndpoints:
         assert "John Smith" in html
         assert "Jane Doe" in html
         assert "P22P6 Status" in html
+        assert "Data: unknown" in html
         assert "Retrieve More Data" in html
 
     def test_crew_list_endpoint(self):

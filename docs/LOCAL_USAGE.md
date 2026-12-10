@@ -83,7 +83,7 @@ If your database (`gartan_availability.db`) is already populated and you want to
 python api_server.py
 ```
 
-The API will be available at `http://localhost:5000/v1/`.
+The API will be available at `http://localhost:5000/`.
 
 ## Exploring Data
 

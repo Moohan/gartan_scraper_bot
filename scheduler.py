@@ -13,11 +13,12 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import timedelta
 
 import schedule
 
 from config import Config, ingestion_paused
+from read_status import readiness
+from time_model import register_time_functions
 from utils import get_auth_lock_info, get_now, is_auth_locked
 
 # Configure logging
@@ -49,43 +50,19 @@ def check_auth_lock():
 
 
 def check_database_health() -> bool:
-    """Check if database exists and has recent data"""
+    """Check verified current data, not merely stored positive intervals."""
+    if not os.path.exists(DB_PATH):
+        return False
     try:
-        if not os.path.exists(DB_PATH):
-            logger.warning("Database does not exist")
-            return False
-
         conn = sqlite3.connect(DB_PATH, detect_types=sqlite3.PARSE_DECLTYPES)
-        cursor = conn.cursor()
-
-        # Check if we have crew data
-        cursor.execute("SELECT COUNT(*) FROM crew")
-        crew_count = cursor.fetchone()[0]
-
-        if crew_count == 0:
-            logger.warning("No crew data in database")
+        try:
+            register_time_functions(conn)
+            state = readiness(conn, get_now())
+            return state["ready"]
+        finally:
             conn.close()
-            return False
-
-        # Check if we have recent availability data
-        cursor.execute(
-            """
-            SELECT COUNT(*) FROM crew_availability
-            WHERE end_time > ?
-        """,
-            (get_now() - timedelta(days=1),),
-        )
-        recent_blocks = cursor.fetchone()[0]
-
-        conn.close()
-
-        logger.info(
-            f"Database health: {crew_count} crew, {recent_blocks} recent blocks"
-        )
-        return recent_blocks > 0
-
-    except Exception as e:
-        logger.error(f"Database health check failed: {e}")
+    except sqlite3.Error:
+        logger.warning("Database readiness unavailable")
         return False
 
 
