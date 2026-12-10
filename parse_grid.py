@@ -9,7 +9,8 @@ from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union
 
 from bs4 import BeautifulSoup, NavigableString, Tag  # type: ignore
 
-from utils import get_now, log_debug, parse_uk_date, parse_uk_datetime
+from time_model import as_utc, slot_intervals, slot_start
+from utils import LONDON_TZ, get_now, log_debug, parse_uk_date
 
 # Type aliases for clarity
 GridElement = Union[Tag, NavigableString]
@@ -40,83 +41,29 @@ def safe_find_all(element: Union[Tag, BeautifulSoup], name: str, **kwargs) -> Li
     return [r for r in results if isinstance(r, Tag)]
 
 
-def _find_next_availability_block(
-    slot_tuples: list[tuple[dt, bool]], start_idx: int, now: dt
-) -> tuple[Optional[dt], Optional[dt], Optional[str]]:
-    """Find next block of continuous availability from given index."""
-    if start_idx >= len(slot_tuples):
-        return None, None, None
-
-    next_avail = None
-    available_for = None
-
-    for idx in range(start_idx, len(slot_tuples)):
-        slot_dt, avail = slot_tuples[idx]
-        if slot_dt >= now and avail:
-            next_avail = slot_dt
-            last_true_dt = slot_dt
-            next_avail_until_dt = None
-
-            # Look ahead for continuous availability
-            for j in range(idx + 1, len(slot_tuples)):
-                next_dt, next_avail_val = slot_tuples[j]
-                if next_avail_val:
-                    last_true_dt = next_dt
-                    if (last_true_dt - slot_dt).total_seconds() / 3600.0 >= 72:
-                        break  # Stop if we have a 72h+ block
-                else:
-                    next_avail_until_dt = next_dt
-                    break
-
-            # Calculate duration
-            duration_hours = (last_true_dt - slot_dt).total_seconds() / 3600.0 + 0.25
-            available_for = (
-                ">72h" if duration_hours >= 72 else f"{round(duration_hours, 2)}h"
-            )
-
-            return next_avail, next_avail_until_dt, available_for
-
-    return None, None, None
-
-
-def _calculate_current_availability(
-    slot_tuples: list[tuple[dt, bool]], now: dt
-) -> tuple[bool, int]:
-    """Check if available right now and get current slot index."""
-    covering_idx = None
-    for idx, (slot_dt, _) in enumerate(slot_tuples):
-        if slot_dt > now:
-            covering_idx = idx - 1 if idx > 0 else 0
-            break
-
-    if covering_idx is None and slot_tuples:
-        covering_idx = len(slot_tuples) - 1
-
-    available_now = False
-    if covering_idx is not None:
-        _, avail = slot_tuples[covering_idx]
-        available_now = avail
-
-    return available_now, covering_idx or 0
-
-
 def _calculate_availability_summary(
-    slot_tuples: list[tuple[dt, bool]], now: dt
+    slot_tuples: list[tuple[dt, bool]], now: dt, resolution: int = 60
 ) -> dict:
-    """Calculates availability summary fields from sorted (datetime, available) tuples."""
-    available_now, current_idx = _calculate_current_availability(slot_tuples, now)
-    next_avail, next_avail_until_dt, available_for = _find_next_availability_block(
-        slot_tuples, current_idx, now
-    )
+    """Summarise verified half-open intervals using elapsed UTC time."""
+    _, positive = slot_intervals(dict(slot_tuples), resolution)
+    now = as_utc(now)
+    available_now = any(start <= now < end for start, end in positive)
+    next_block = next(((s, e) for s, e in positive if e > now), None)
+    next_start = next_end = available_for = None
+    if next_block:
+        start, end = next_block
+        next_start = max(start, now)
+        next_end = end
+        hours = (end - next_start).total_seconds() / 3600
+        available_for = ">72h" if hours >= 72 else f"{round(hours, 2)}h"
+
+    def display(value):
+        return value.astimezone(LONDON_TZ).strftime("%d/%m/%Y %H:%M") if value else None
 
     return {
         "available_now": available_now,
-        "next_available": next_avail.strftime("%d/%m/%Y %H:%M") if next_avail else None,
-        "next_available_until": (
-            next_avail_until_dt.strftime("%d/%m/%Y %H:%M")
-            if next_avail_until_dt
-            else None
-        ),
+        "next_available": display(next_start),
+        "next_available_until": display(next_end),
         "available_for": available_for,
     }
 
@@ -148,7 +95,7 @@ def aggregate_appliance_availability(
         slot_tuples = []
         for slot, avail in availability.items():
             try:
-                slot_dt = parse_uk_datetime(slot)
+                slot_dt = slot_start(slot)
                 slot_tuples.append((slot_dt, avail))
             except Exception:
                 log_debug("parsing", f"Failed to parse slot: {slot}")
@@ -183,7 +130,7 @@ def _get_slot_datetimes(availability: dict) -> list[tuple[dt, bool]]:
     slot_datetimes = []
     for slot, is_avail in availability.items():
         try:
-            slot_dt = parse_uk_datetime(slot)
+            slot_dt = slot_start(slot)
             slot_datetimes.append((slot_dt, is_avail))
         except (ValueError, TypeError):
             log_debug("parsing", f"Failed to parse slot: {slot}")
@@ -652,7 +599,7 @@ def aggregate_crew_availability(
         slot_tuples = []
         for slot, avail in crew["_all_slots"]:
             try:
-                slot_dt = parse_uk_datetime(slot)
+                slot_dt = slot_start(slot)
                 slot_tuples.append((slot_dt, avail))
             except Exception:
                 log_debug("parsing", f"Failed to parse slot: {slot}")

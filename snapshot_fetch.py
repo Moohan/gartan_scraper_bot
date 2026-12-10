@@ -13,6 +13,7 @@ from typing import Callable, Literal
 from bs4 import BeautifulSoup
 
 from parse_grid import parse_grid_html
+from time_model import slot_start
 
 HOURLY_SLOTS = tuple(f"{hour:02d}00" for hour in range(24))
 
@@ -61,6 +62,12 @@ def validate_grid(html: str, scope: GridScope) -> str | None:
     """Return a sanitised reason when the supported hourly grid is incomplete."""
     if scope.resolution != 60:
         return "unsupported-resolution"
+    try:
+        for slot in HOURLY_SLOTS:
+            slot_start(f"{scope.booking_date} {slot}")
+    except ValueError:
+        # The source's clock-change layout has not been verified.
+        return "unverified-clock-change-layout"
     soup = BeautifulSoup(html, "html.parser")
     table = soup.find("table", id="gridAvail")
     if table is None:

@@ -180,7 +180,7 @@ def test_unknown_slot_preserves_older_coverage_and_availability(tmp_path):
     assert (
         conn.execute(
             "SELECT observed_at FROM entity_coverage WHERE kind='crew' AND start_time=?",
-            (parse_uk_datetime("01/06/2026 1200"),),
+            (parse_uk_datetime("01/06/2026 1200").astimezone(timezone.utc),),
         ).fetchone()[0]
         == first[0].observed_at.isoformat()
     )

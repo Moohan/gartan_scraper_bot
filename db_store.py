@@ -1,12 +1,15 @@
 """Database storage functions for Gartan Scraper Bot."""
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from config import config
 from snapshot_fetch import HOURLY_SLOTS
-from utils import ensure_london, parse_uk_datetime
+from time_model import as_utc as _utc
+from time_model import merge_intervals as _merge_intervals
+from time_model import slot_intervals as _slot_intervals
+from utils import ensure_london
 
 # Configure sqlite3 datetime adapters for Python 3.12+ compatibility
 sqlite3.register_adapter(datetime, lambda dt: dt.isoformat())
@@ -135,118 +138,11 @@ def init_db(db_path: str = DB_PATH, reset: bool = False):
 
 
 def _convert_slots_to_blocks(
-    availability: Dict[str, bool],
+    availability: Dict[str, bool], resolution: int = 60
 ) -> List[Dict[str, datetime]]:
-    """Converts a dictionary of slots into a list of continuous availability blocks.
-
-    Dynamically detects the resolution (e.g. 15m or 60m) and correctly handles
-    time gaps between blocks.
-    """
-    from logging_config import get_logger
-
-    logger = get_logger()
-
-    if not availability:
-        return []
-
-    # Sort availability by timestamp
-    sorted_slots = sorted(
-        [
-            (parse_uk_datetime(slot), is_available)
-            for slot, is_available in availability.items()
-        ]
-    )
-
-    # 1. Determine Resolution (default to 60m if not detectable, as seen in Gartan)
-    resolution = timedelta(minutes=60)
-    if len(sorted_slots) > 1:
-        # Find the most common difference between adjacent slots
-        diffs = []
-        for i in range(len(sorted_slots) - 1):
-            diff = sorted_slots[i + 1][0] - sorted_slots[i][0]
-            if diff > timedelta(0):
-                diffs.append(diff)
-
-        if diffs:
-            # Simple heuristic: use the minimum positive difference as the resolution
-            resolution = min(diffs)
-            logger.debug(f"Detected slot resolution: {resolution}")
-
-    blocks = []
-    in_block = False
-    block_start = None
-    prev_slot_time = None
-
-    for i, (slot_time, is_available) in enumerate(sorted_slots):
-        if is_available:
-            if not in_block:
-                # Start new block
-                in_block = True
-                block_start = slot_time
-            else:
-                # Already in a block, check for gaps
-                if prev_slot_time and (slot_time - prev_slot_time) > resolution:
-                    # Gap detected! Close previous block and start new one
-                    blocks.append(
-                        {
-                            "start_time": block_start,
-                            "end_time": prev_slot_time + resolution,
-                        }
-                    )
-                    block_start = slot_time
-        else:
-            if in_block:
-                # Available -> Unavailable transition. Close block at the current unavailable slot.
-                blocks.append({"start_time": block_start, "end_time": slot_time})
-                in_block = False
-                block_start = None
-
-        prev_slot_time = slot_time
-
-    # Close the last block if still open
-    if in_block and block_start and prev_slot_time:
-        blocks.append(
-            {"start_time": block_start, "end_time": prev_slot_time + resolution}
-        )
-
-    logger.debug(
-        f"Converted {len(availability)} slots into {len(blocks)} blocks using {resolution} resolution."
-    )
-    return blocks
-
-
-def _utc(value: datetime) -> datetime:
-    return ensure_london(value).astimezone(timezone.utc)
-
-
-def _merge_intervals(intervals):
-    merged = []
-    for start, end in sorted(intervals):
-        if start >= end:
-            raise ValueError("Invalid interval")
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
-        else:
-            merged.append((start, end))
-    return merged
-
-
-def _slot_intervals(availability, resolution=60):
-    """Exact coverage of observed slots and its positive subset."""
-    coverage = []
-    positive = []
-    for slot, available in availability.items():
-        if available is None:
-            continue
-        if not isinstance(available, bool):
-            raise ValueError("Availability must be a boolean or unknown")
-        start = _utc(parse_uk_datetime(slot))
-        end = start + timedelta(minutes=resolution)
-        interval = (start, end)
-        coverage.append(interval)
-        if available:
-            positive.append(interval)
-    return _merge_intervals(coverage), _merge_intervals(positive)
+    """Legacy helper using the same explicit slot model as ingestion."""
+    _, positive = _slot_intervals(availability, resolution)
+    return [{"start_time": start, "end_time": end} for start, end in positive]
 
 
 def _subtract(interval, coverage):
@@ -295,7 +191,7 @@ def _replace_entity(conn, kind, entity_id, coverage, positive):
     for start, end in sorted(desired - existing):
         conn.execute(
             f"INSERT INTO {table} ({id_column}, start_time, end_time) VALUES (?, ?, ?)",
-            (entity_id, ensure_london(start), ensure_london(end)),
+            (entity_id, start, end),
         )
 
 
@@ -421,7 +317,7 @@ def _replace_coverage(conn, kind, entity_id, key, observed_at, coverage):
     conn.executemany(
         "INSERT INTO entity_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
-            (*entity_key, ensure_london(start), ensure_london(end), timestamp)
+            (*entity_key, start, end, timestamp)
             for start, end, timestamp in [
                 *remaining,
                 *((start, end, observed_at) for start, end in coverage),

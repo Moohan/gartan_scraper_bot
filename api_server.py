@@ -28,6 +28,7 @@ from config import config, ingestion_paused
 from db_store import ensure_admin_user
 from gartan_fetch import fetch_station_feed_html
 from parse_grid import parse_station_feed_html
+from time_model import as_utc, merge_intervals, register_time_functions, week_bounds
 from utils import ensure_london, get_now, is_auth_locked
 
 # Configure logging
@@ -148,6 +149,7 @@ def get_db():
         if g:
             if "db" not in g:
                 g.db = sqlite3.connect(DB_PATH, detect_types=sqlite3.PARSE_DECLTYPES)
+                register_time_functions(g.db)
                 g.db.row_factory = sqlite3.Row
             return g.db
     except RuntimeError:
@@ -155,6 +157,7 @@ def get_db():
         pass
     # Fallback for non-request context (e.g. benchmarking)
     conn = sqlite3.connect(DB_PATH, detect_types=sqlite3.PARSE_DECLTYPES)
+    register_time_functions(conn)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -178,29 +181,13 @@ def parse_dt(val):
 
 
 def get_week_boundaries() -> Tuple[datetime, datetime]:
-    now = get_now()
-    # Monday is start of week in UK
-    monday = (now - timedelta(days=now.weekday())).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    sunday = monday + timedelta(days=6, hours=23, minutes=59, seconds=59)
-    return monday, sunday
+    return week_bounds(get_now())
 
 
 def merge_periods(
     periods: List[Tuple[datetime, datetime]],
 ) -> List[Tuple[datetime, datetime]]:
-    if not periods:
-        return []
-    sorted_p = sorted(periods, key=lambda x: x[0])
-    merged = [sorted_p[0]]
-    for curr_s, curr_e in sorted_p[1:]:
-        last_s, last_e = merged[-1]
-        if curr_s <= last_e:
-            merged[-1] = (last_s, max(last_e, curr_e))
-        else:
-            merged.append((curr_s, curr_e))
-    return merged
+    return merge_intervals(periods)
 
 
 def format_hours(minutes: Optional[int]) -> Optional[str]:
@@ -214,12 +201,12 @@ def get_availability(target_id: int, table: str, now: datetime) -> Dict:
     with get_db() as conn:
         if table == "crew_availability":
             row = conn.execute(
-                "SELECT end_time FROM crew_availability WHERE crew_id = ? AND start_time <= ? AND end_time > ? ORDER BY end_time DESC LIMIT 1",
+                "SELECT end_time FROM crew_availability WHERE crew_id = ? AND utc_epoch(start_time) <= utc_epoch(?) AND utc_epoch(end_time) > utc_epoch(?) ORDER BY utc_epoch(end_time) DESC LIMIT 1",
                 (target_id, now, now),
             ).fetchone()
         elif table == "appliance_availability":
             row = conn.execute(
-                "SELECT end_time FROM appliance_availability WHERE appliance_id = ? AND start_time <= ? AND end_time > ? ORDER BY end_time DESC LIMIT 1",
+                "SELECT end_time FROM appliance_availability WHERE appliance_id = ? AND utc_epoch(start_time) <= utc_epoch(?) AND utc_epoch(end_time) > utc_epoch(?) ORDER BY utc_epoch(end_time) DESC LIMIT 1",
                 (target_id, now, now),
             ).fetchone()
         else:
@@ -240,7 +227,7 @@ def get_crew_list() -> List[Dict]:
             SELECT c.id, c.name, c.role, c.skills, c.contract_hours, ca.end_time
             FROM crew c
             LEFT JOIN crew_availability ca ON c.id = ca.crew_id
-            AND ca.start_time <= ? AND ca.end_time > ?
+            AND utc_epoch(ca.start_time) <= utc_epoch(?) AND utc_epoch(ca.end_time) > utc_epoch(?)
             ORDER BY c.name
             """,
             (now, now),
@@ -255,7 +242,7 @@ def _format_avail_info(row, now):
         return {"available": False, "duration": None, "end_time_display": None}
 
     # end_time is already an aware datetime due to sqlite3 converter
-    dur = int((end_time - now).total_seconds() / 60)
+    dur = int((as_utc(end_time) - as_utc(now)).total_seconds() / 60)
     return {
         "available": True,
         "duration": format_hours(dur),
@@ -264,21 +251,21 @@ def _format_avail_info(row, now):
 
 
 def get_weekly_stats(crew_id: int) -> Dict:
-    start, end = get_week_boundaries()
-    now = get_now()
+    start, end = map(as_utc, get_week_boundaries())
+    now = as_utc(get_now())
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT start_time, end_time FROM crew_availability WHERE crew_id = ? AND end_time > ? AND start_time < ?",
+            "SELECT start_time, end_time FROM crew_availability WHERE crew_id = ? AND utc_epoch(end_time) > utc_epoch(?) AND utc_epoch(start_time) < utc_epoch(?)",
             (crew_id, start, end),
         ).fetchall()
         planned, achieved = [], []
         for r in rows:
-            s, e = parse_dt(r[0]), parse_dt(r[1])
-            planned.append((max(s, start), min(e, end)))
-            if e <= now:
-                achieved.append((max(s, start), e))
-            elif s < now:
-                achieved.append((max(s, start), now))
+            s, e = as_utc(parse_dt(r[0])), as_utc(parse_dt(r[1]))
+            left, right = max(s, start), min(e, end)
+            if left < right:
+                planned.append((left, right))
+                if left < min(right, now):
+                    achieved.append((left, min(right, now)))
 
         def total_hrs(p):
             return sum((e - s).total_seconds() / 3600 for s, e in merge_periods(p))
@@ -360,7 +347,7 @@ def get_current_max_days() -> int:
     try:
         with get_db() as conn:
             c = conn.cursor()
-            c.execute("SELECT MAX(end_time) FROM crew_availability")
+            c.execute("SELECT end_time FROM crew_availability ORDER BY utc_epoch(end_time) DESC LIMIT 1")
             row = c.fetchone()
         if not row or not row[0]:
             return 3  # Default if no data
@@ -371,7 +358,7 @@ def get_current_max_days() -> int:
         max_end_time = ensure_london(max_end_time)
 
         now = get_now()
-        delta = max_end_time - now
+        delta = as_utc(max_end_time) - as_utc(now)
         days = max(1, delta.days)
         return days
     except Exception as e:
@@ -494,7 +481,7 @@ def root():
                 SELECT c.*, ca.end_time
                 FROM crew c
                 LEFT JOIN crew_availability ca ON c.id = ca.crew_id
-                AND ca.start_time <= ? AND ca.end_time > ?
+                AND utc_epoch(ca.start_time) <= utc_epoch(?) AND utc_epoch(ca.end_time) > utc_epoch(?)
                 ORDER BY
                     (ca.end_time IS NULL),
                     CASE c.role
@@ -535,8 +522,8 @@ def root():
                 """
                 SELECT aa.end_time FROM appliance a
                 JOIN appliance_availability aa ON a.id = aa.appliance_id
-                WHERE a.name = 'P22P6' AND aa.start_time <= ? AND aa.end_time > ?
-                ORDER BY aa.end_time DESC LIMIT 1
+                WHERE a.name = 'P22P6' AND utc_epoch(aa.start_time) <= utc_epoch(?) AND utc_epoch(aa.end_time) > utc_epoch(?)
+                ORDER BY utc_epoch(aa.end_time) DESC LIMIT 1
                 """,
                 (now, now),
             ).fetchone()
@@ -680,7 +667,7 @@ def app_avail(name):
             base = get_availability(app["id"], "appliance_availability", now)
             if name == "P22P6":
                 available_crew = conn.execute(
-                    "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE start_time <= ? AND end_time > ?)",
+                    "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE utc_epoch(start_time) <= utc_epoch(?) AND utc_epoch(end_time) > utc_epoch(?))",
                     (now, now),
                 ).fetchall()
                 return jsonify(
@@ -705,7 +692,7 @@ def app_dur(name):
             base = get_availability(app["id"], "appliance_availability", now)
             if name == "P22P6":
                 available_crew = conn.execute(
-                    "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE start_time <= ? AND end_time > ?)",
+                    "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE utc_epoch(start_time) <= utc_epoch(?) AND utc_epoch(end_time) > utc_epoch(?))",
                     (now, now),
                 ).fetchall()
                 if not (
@@ -753,7 +740,7 @@ def get_appliance_available_data(name):
         base = get_availability(app["id"], "appliance_availability", now)
         if name == "P22P6":
             available_crew = conn.execute(
-                "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE start_time <= ? AND end_time > ?)",
+                "SELECT role, skills FROM crew WHERE id IN (SELECT crew_id FROM crew_availability WHERE utc_epoch(start_time) <= utc_epoch(?) AND utc_epoch(end_time) > utc_epoch(?))",
                 (now, now),
             ).fetchall()
             return {

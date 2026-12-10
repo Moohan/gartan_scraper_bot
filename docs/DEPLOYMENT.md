@@ -146,3 +146,12 @@ scope verification and the remaining rollout gates are satisfied.
 ### Migration Note
 
 If you are migrating from an older configuration (with `deploy/pi-docker-compose.yml` or `docker-compose.prod.yml`), those files have been removed. The unified `docker-compose.yml` now relies on `.env` overrides to handle custom paths and production-ready images. Set `DOCKER_IMAGE` to a specific published tag you have verified and approved, then run `docker compose up -d`.
+
+### Time model and clock changes
+
+New availability and coverage boundaries are UTC instants; legacy UK-local
+rows remain readable without destructive migration. Weeks use UK Monday to
+Monday, with elapsed duration calculated in UTC. The source's repeated or
+missing clock-change slot labels have not been verified, so those snapshots
+are rejected rather than guessed. The last good data is preserved. Do not
+enable other resolutions until their source layouts have been verified.

@@ -229,9 +229,10 @@ class TestAPIEndpoints:
 
     def test_week_boundaries_logic(self):
         """Test get_week_boundaries internal helper."""
-        monday, sunday = api_server.get_week_boundaries()
-        assert monday.weekday() == 0  # Monday
-        assert sunday.weekday() == 6  # Sunday
+        monday, next_monday = api_server.get_week_boundaries()
+        assert monday.weekday() == 0
+        assert next_monday.weekday() == 0
+        assert next_monday - monday == timedelta(days=7)
         assert (sunday - monday).days == 6
 
     def test_hours_precision_logic(self):
