@@ -165,3 +165,20 @@ def test_invalid_rebuild_cannot_change_existing_db(tmp_path):
     assert blocks(conn, "crew_availability") == before
     assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
     conn.close()
+
+
+def test_unknown_slot_preserves_older_coverage_and_availability(tmp_path):
+    conn = init_db(str(tmp_path / "existing.db"))
+    first = batch_day("01/06/2026", True)
+    ingest_batch(conn, [first])
+    second = batch_day("01/06/2026", False)
+    second[1]["crew_availability"][0]["availability"]["01/06/2026 1200"] = None
+    ingest_batch(conn, [second])
+    assert blocks(conn, "crew_availability") == [
+        (parse_uk_datetime("01/06/2026 1200"), parse_uk_datetime("01/06/2026 1300"))
+    ]
+    assert conn.execute(
+        "SELECT observed_at FROM entity_coverage WHERE kind='crew' AND start_time=?",
+        (parse_uk_datetime("01/06/2026 1200"),),
+    ).fetchone()[0] == first[0].observed_at.isoformat()
+    conn.close()

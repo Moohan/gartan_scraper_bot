@@ -358,6 +358,8 @@ def _stage_batch(batch, reset):
             availability = info["availability"]
             if not name or set(availability) != expected:
                 raise ValueError("Entity slot coverage is incomplete")
+            if reset and any(value is None for value in availability.values()):
+                raise ValueError("Rebuild cannot replace unknown slots")
             coverage, positive = _slot_intervals(availability, scope.resolution)
             entities.append((kind, name, info, coverage, positive))
         staged.append((snapshot, entities))
@@ -388,6 +390,44 @@ def _record_snapshot(conn, snapshot):
         (*key, observed_at, snapshot.source),
     )
     return key, observed_at
+
+
+def _replace_coverage(conn, kind, entity_id, key, observed_at, coverage):
+    """Retain the original observation time outside newly verified coverage."""
+    if not coverage:
+        return
+    entity_key = (kind, entity_id, *key)
+    prior = conn.execute(
+        """
+        SELECT start_time, end_time, observed_at FROM entity_coverage
+        WHERE kind=? AND entity_id=? AND source=? AND station=?
+            AND booking_date=? AND resolution=?
+        """,
+        entity_key,
+    ).fetchall()
+    remaining = [
+        (*tail, timestamp)
+        for start, end, timestamp in prior
+        for tail in _subtract((_utc(start), _utc(end)), coverage)
+    ]
+    conn.execute(
+        """
+        DELETE FROM entity_coverage
+        WHERE kind=? AND entity_id=? AND source=? AND station=?
+            AND booking_date=? AND resolution=?
+        """,
+        entity_key,
+    )
+    conn.executemany(
+        "INSERT INTO entity_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (*entity_key, ensure_london(start), ensure_london(end), timestamp)
+            for start, end, timestamp in [
+                *remaining,
+                *((start, end, observed_at) for start, end in coverage),
+            ]
+        ],
+    )
 
 
 def ingest_batch(conn, batch, reset=False):
@@ -429,32 +469,7 @@ def ingest_batch(conn, batch, reset=False):
                 group = entity_updates.setdefault((kind, entity_id), ([], []))
                 group[0].extend(coverage)
                 group[1].extend(positive)
-                # Preserve prior coverage for omitted entities and unknown slots.
-                # For the currently supported complete hourly grid, a covered
-                # entity has one contiguous day (PR 3 handles clock changes).
-                if coverage:
-                    conn.execute(
-                        """
-                        DELETE FROM entity_coverage
-                        WHERE kind=? AND entity_id=? AND source=? AND station=?
-                            AND booking_date=? AND resolution=?
-                        """,
-                        (kind, entity_id, *key),
-                    )
-                    conn.executemany(
-                        "INSERT INTO entity_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [
-                            (
-                                kind,
-                                entity_id,
-                                *key,
-                                ensure_london(start),
-                                ensure_london(end),
-                                observed_at,
-                            )
-                            for start, end in coverage
-                        ],
-                    )
+                _replace_coverage(conn, kind, entity_id, key, observed_at, coverage)
         for (kind, entity_id), (coverage, positive) in entity_updates.items():
             _replace_entity(
                 conn,
