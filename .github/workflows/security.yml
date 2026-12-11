@@ -6,6 +6,7 @@ on:
     - cron: '0 9 * * 1'
   workflow_dispatch:
   push:
+    branches: [ main ]
     paths:
       - 'requirements-dev.txt'
       - 'requirements.txt'
@@ -24,10 +25,12 @@ jobs:
     
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
       
     - name: Set up Python
-      uses: actions/setup-python@v7
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
         python-version: "3.13"
         
@@ -54,7 +57,7 @@ jobs:
       run: pip-audit -r requirements.txt -r requirements-dev.txt --format=json --output=pip-audit-report.json
         
     - name: Upload security reports
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       if: always()
       with:
         name: security-reports
@@ -69,7 +72,7 @@ jobs:
         pip list --outdated
         
     - name: Upload outdated packages report
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: outdated-packages
         path: outdated-packages.json
@@ -80,21 +83,23 @@ jobs:
     
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
       
     - name: Build Docker image
       run: |
         docker build -t gartan-scraper:security-scan .
         
     - name: Run Trivy vulnerability scanner
-      uses: aquasecurity/trivy-action@master
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
         image-ref: 'gartan-scraper:security-scan'
         format: 'sarif'
         output: 'trivy-results.sarif'
         
     - name: Upload Trivy scan results to GitHub Security tab
-      uses: github/codeql-action/upload-sarif@v4.39.5
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       if: always()
       with:
         sarif_file: 'trivy-results.sarif'
