@@ -8,13 +8,46 @@ Core responsibilities:
 """
 
 import os
-from datetime import datetime as dt
 
 import requests
 from bs4 import BeautifulSoup  # type: ignore
 from dotenv import load_dotenv  # type: ignore
 
+from snapshot_fetch import LIVE_SCOPE_VERIFIED
 from utils import log_debug
+
+
+def fetch_snapshot_for_date(
+    session,
+    booking_date,
+    cache_dir="_cache",
+    cache_minutes=15,
+    min_delay=1,
+    max_delay=10,
+    base=1.5,
+    cache_mode=None,
+):
+    """Return a validated, scoped snapshot with its original observation time."""
+    from snapshot_fetch import GridScope, fetch_snapshot
+
+    payload = _build_schedule_payload(booking_date)
+    scope = GridScope(
+        "schedule", payload["brigadeName"], booking_date, payload["resolution"]
+    )
+
+    def fetch():
+        try:
+            return fetch_grid_html_for_date(session, booking_date)
+        finally:
+            _perform_delay(min_delay, max_delay, base)
+
+    return fetch_snapshot(
+        scope,
+        cache_dir=cache_dir,
+        cache_minutes=cache_minutes,
+        cache_mode=cache_mode,
+        fetch=fetch if session is not None else None,
+    )
 
 
 def fetch_and_cache_grid_html(
@@ -27,194 +60,18 @@ def fetch_and_cache_grid_html(
     base=1.5,
     cache_mode=None,
 ):
-    """Return raw grid HTML for booking_date using local cache strategy.
-
-    Parameters:
-        session: authenticated requests-like session.
-        booking_date (str): Date in dd/mm/yyyy format.
-        cache_dir (str): Directory for cache files.
-        cache_minutes (int): Freshness window ( -1 = infinite ).
-        min_delay/max_delay/base: Delay parameters for polite backoff after network fetch.
-        cache_mode (str|None): Override strategy ('no-cache','cache-first','cache-only').
-
-    Returns:
-        str|None: HTML string if retrieved, else None when cache-only miss or fetch failure.
-    """
-    import os
-
-    if not session:
-        log_debug(
-            "error",
-            f"No authenticated session provided for grid HTML fetch: {booking_date}",
-        )
-        # Try to use existing cache if it exists, even if expired, as a fallback
-        cache_file = os.path.join(
-            cache_dir, f"grid_{booking_date.replace('/', '-')}.html"
-        )
-        if os.path.exists(cache_file):
-            try:
-                with open(cache_file, "r", encoding="utf-8") as f:
-                    return f.read()
-            except Exception:
-                pass
-        return ""
-
-    cache_file = os.path.join(cache_dir, f"grid_{booking_date.replace('/', '-')}.html")
-    cache_exists = os.path.exists(cache_file)
-    grid_html = None
-
-    # Handle cache modes
-    if cache_mode == "no-cache":
-        # Always fetch, ignore cache
-        print(
-            f"[NO-CACHE] Downloading fresh grid HTML for {booking_date} (ignoring cache)..."
-        )
-        log_debug("fetch", f"[no-cache] Fetching grid HTML for {booking_date}...")
-        grid_html = _fetch_and_write_cache(session, booking_date, cache_file)
-        _perform_delay(min_delay, max_delay, base)
-        return grid_html
-
-    elif cache_mode == "cache-first":
-        # Use cache if exists, even if stale
-        if cache_exists:
-            print(
-                f"[CACHE-FIRST] Using cached grid HTML for {booking_date} (cache exists, not downloading)..."
-            )
-            log_debug(
-                "cache", f"[cache-first] Using cached grid HTML for {booking_date}."
-            )
-            try:
-                with open(cache_file, "r", encoding="utf-8") as f:
-                    grid_html = f.read()
-                # No delay for cache
-                return grid_html
-            except (UnicodeDecodeError, IOError) as e:
-                print(
-                    f"[CACHE-FIRST] Cache file corrupted, downloading fresh data: {e}"
-                )
-                log_debug(
-                    "cache", f"[cache-first] Cache corrupted, fetching fresh: {e}"
-                )
-                grid_html = _fetch_and_write_cache(session, booking_date, cache_file)
-                _perform_delay(min_delay, max_delay, base)
-                return grid_html
-        else:
-            print(
-                f"[CACHE-FIRST] Downloading grid HTML for {booking_date} (no cache found)..."
-            )
-            log_debug(
-                "fetch", f"[cache-first] Fetching grid HTML for {booking_date}..."
-            )
-            grid_html = _fetch_and_write_cache(session, booking_date, cache_file)
-            _perform_delay(min_delay, max_delay, base)
-            return grid_html
-
-    elif cache_mode == "cache-only":
-        # Only use cache, never fetch
-        if cache_exists:
-            print(
-                f"[CACHE-ONLY] Using cached grid HTML for {booking_date} (cache exists, not downloading)..."
-            )
-            log_debug(
-                "cache", f"[cache-only] Using cached grid HTML for {booking_date}."
-            )
-            try:
-                with open(cache_file, "r", encoding="utf-8") as f:
-                    grid_html = f.read()
-                # No delay for cache
-                return grid_html
-            except (UnicodeDecodeError, IOError) as e:
-                print(f"[CACHE-ONLY] Cache file corrupted: {e}")
-                log_debug("cache", f"[cache-only] Cache corrupted: {e}")
-                return None
-        else:
-            print(
-                f"[CACHE-ONLY] No cached grid HTML for {booking_date} (no cache found, not downloading)..."
-            )
-            log_debug("cache", f"[cache-only] No cached grid HTML for {booking_date}.")
-            return None
-
-    # Default: check cache expiry
-    if _is_cache_valid(cache_file, cache_minutes):
-        print(f"[CACHE] Using cached grid HTML for {booking_date} (cache is fresh)...")
-        log_debug("cache", f"Using cached grid HTML for {booking_date}.")
-        try:
-            with open(cache_file, "r", encoding="utf-8") as f:
-                grid_html = f.read()
-            # No delay for cache
-            return grid_html
-        except (UnicodeDecodeError, IOError) as e:
-            print(f"[CACHE] Cache file corrupted, downloading fresh data: {e}")
-            log_debug("cache", f"Cache corrupted, fetching fresh: {e}")
-            # Fall through to fetch fresh data
-
-    print(
-        f"[FETCH] Downloading grid HTML for {booking_date} (cache expired or missing)..."
+    """Compatibility wrapper: return only usable HTML, never a stale fallback."""
+    result = fetch_snapshot_for_date(
+        session,
+        booking_date,
+        cache_dir,
+        cache_minutes,
+        min_delay,
+        max_delay,
+        base,
+        cache_mode,
     )
-    log_debug("fetch", f"Fetching grid HTML for {booking_date}...")
-    grid_html = _fetch_and_write_cache(session, booking_date, cache_file)
-    _perform_delay(min_delay, max_delay, base)
-    # If fetch failed (None), return empty string as a graceful fallback for callers that
-    # expect a non-None value after cache corruption handling tests.
-    return grid_html if grid_html is not None else ""
-
-
-def _is_cache_valid(cache_file: str, cache_minutes: int) -> bool:
-    """
-    Check if the cache file exists and is not expired.
-
-    Args:
-        cache_file: Path to cache file
-        cache_minutes: Cache expiry in minutes (-1 = infinite cache for historic data)
-
-    Returns:
-        True if cache is valid and should be used
-    """
-    if not os.path.exists(cache_file):
-        return False
-
-    # Historic data with infinite cache
-    if cache_minutes == -1:
-        return True
-
-    # Time-based cache expiry for current/future data
-    try:
-        mtime = os.path.getmtime(cache_file)
-    except FileNotFoundError:
-        # File does not exist on filesystem though os.path.exists may have been mocked.
-        return False
-    except OSError:
-        # Propagate permission and other OS-level errors for caller to handle/tests
-        raise
-    if (dt.now() - dt.fromtimestamp(mtime)).total_seconds() / 60 < cache_minutes:
-        return True
-    return False
-
-
-def _fetch_and_write_cache(session, booking_date, cache_file):
-    """Fetch grid HTML and write it to the cache file."""
-    grid_html = fetch_grid_html_for_date(session, booking_date)
-    if grid_html:
-        import os
-
-        cache_dir = os.path.dirname(cache_file) or "."
-        # Create cache directory if missing (CI environments may not have it yet)
-        try:
-            os.makedirs(cache_dir, exist_ok=True)
-        except OSError:
-            # If directory creation fails, skip writing (function still returns html)
-            log_debug(
-                "cache",
-                f"Could not create cache dir {cache_dir}, continuing without cache write",
-            )
-        else:
-            try:
-                with open(cache_file, "w", encoding="utf-8") as f:
-                    f.write(grid_html)
-            except Exception as e:
-                # Catch any error writing cache (permission, encoding, etc.)
-                log_debug("cache", f"Failed writing cache file {cache_file}: {e}")
-    return grid_html
+    return result.html if result.usable else None
 
 
 def _perform_delay(min_delay, max_delay, base):
@@ -268,6 +125,8 @@ def fetch_station_feed_html(session) -> str | None:
     Returns:
         str: The HTML content of the page, or None if the request fails or session is not provided.
     """
+    if not LIVE_SCOPE_VERIFIED:
+        return None
     if not session:
         log_debug(
             "warn",
@@ -275,11 +134,11 @@ def fetch_station_feed_html(session) -> str | None:
         )
         return None
     try:
-        response = session.get(STATION_FEED_URL)
+        response = session.get(STATION_FEED_URL, timeout=(5, 20))
         response.raise_for_status()  # Raise an exception for bad status codes
         return response.text
     except requests.exceptions.RequestException as e:
-        log_debug("error", f"Failed to fetch station feed: {e}")
+        log_debug("error", "Failed to fetch station feed")
         return None
 
 
@@ -309,6 +168,9 @@ def gartan_login_and_get_session():
     """
     global _authenticated_session, _session_authenticated_time
     import time
+
+    if not LIVE_SCOPE_VERIFIED:
+        raise AuthenticationError("Source scope adapter is not verified")
 
     username, password = _get_credentials()
     # Debug log intentionally excludes credential values and credential-derived fields.
@@ -359,22 +221,22 @@ def gartan_login_and_get_session():
 
         return session
     except AuthenticationError as e:
-        log_debug("error", f"Authentication failed: {str(e)}")
+        log_debug("error", "Authentication failed")
         # Clear any cached session on auth failures to avoid leaking state between calls/tests
         _authenticated_session = None
         _session_authenticated_time = None
         raise  # Re-raise auth errors to stop retries
     except requests.exceptions.RequestException as e:
         # Network-level issues should return None so callers/tests can handle retries
-        log_debug("error", f"Network error during login: {e}")
+        log_debug("error", "Network error during login")
         _authenticated_session = None
         _session_authenticated_time = None
         return None
     except Exception as e:
-        log_debug("error", f"Unexpected error during login: {str(e)}")
+        log_debug("error", "Unexpected error during login")
         _authenticated_session = None
         _session_authenticated_time = None
-        raise AuthenticationError(f"Login failed due to unexpected error: {str(e)}")
+        raise AuthenticationError("Unexpected login error") from e
 
 
 def _get_login_form(session):
@@ -382,13 +244,7 @@ def _get_login_form(session):
     Retrieve the login form from the login page.
     Returns the form element and the response object.
     """
-    resp = session.get(LOGIN_URL)
-    # Some test fakes may not provide a full requests.Session-like cookies API; be defensive
-    try:
-        cookies_dict = session.cookies.get_dict()
-    except Exception:
-        cookies_dict = {}
-    log_debug("session", f"Initial cookies: {cookies_dict}")
+    resp = session.get(LOGIN_URL, timeout=(5, 20))
 
     # Try lxml parser first for speed/consistency, but fall back to built-in parser when lxml is not available
     try:
@@ -494,21 +350,11 @@ def _post_login(session, post_url, payload, headers):
     Raises AuthenticationError if login fails.
     """
     encoded_payload = urlencode(payload)
-    try:
-        before_cookies = session.cookies.get_dict()
-    except Exception:
-        before_cookies = {}
-    log_debug("session", f"Cookies before login POST: {before_cookies}")
-    # Some test doubles may not accept allow_redirects kw; call without extra kwargs
-    login_resp = session.post(post_url, data=encoded_payload, headers=headers)
-    try:
-        after_cookies = session.cookies.get_dict()
-    except Exception:
-        after_cookies = {}
-    log_debug("session", f"Cookies after login POST: {after_cookies}")
+    login_resp = session.post(
+        post_url, data=encoded_payload, headers=headers, timeout=(5, 20)
+    )
     if login_resp.status_code != 200:
         log_debug("error", f"Login POST failed with status: {login_resp.status_code}")
-        log_debug("error", f"Response content: {login_resp.text}")
         raise AuthenticationError(
             "Login request failed - incorrect credentials", is_credential_failure=True
         )
@@ -532,7 +378,7 @@ def _get_data_page(session, headers):
         AuthenticationError: If authentication check fails.
     """
     try:
-        data_resp = session.get(DATA_URL, headers=headers)
+        data_resp = session.get(DATA_URL, headers=headers, timeout=(5, 20))
         if data_resp.status_code != 200:
             log_debug("error", f"Failed to retrieve data page: {data_resp.status_code}")
             raise AuthenticationError(f"Access denied (HTTP {data_resp.status_code})")
@@ -545,8 +391,8 @@ def _get_data_page(session, headers):
     except AuthenticationError:
         raise
     except Exception as e:
-        log_debug("error", f"Unexpected error checking authentication: {str(e)}")
-        raise AuthenticationError(f"Failed to verify login: {str(e)}")
+        log_debug("error", "Unexpected error checking authentication")
+        raise AuthenticationError("Failed to verify login") from e
 
 
 def fetch_grid_html_for_date(session, booking_date):
@@ -554,57 +400,12 @@ def fetch_grid_html_for_date(session, booking_date):
     Given an authenticated session and a booking_date (str, dd/mm/yyyy), fetch the grid HTML for that date.
     Returns grid_html or None.
     """
+    if not LIVE_SCOPE_VERIFIED:
+        return None
     schedule_url = SCHEDULE_URL
     payload = _build_schedule_payload(booking_date)
     headers = _get_schedule_headers()
     return _post_schedule_request(session, schedule_url, payload, headers, booking_date)
-
-
-# CLI for direct testing of cache modes
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        description="Test grid HTML fetch/caching with cache modes."
-    )
-    parser.add_argument(
-        "--no-cache", action="store_true", help="Always download, ignore cache"
-    )
-    parser.add_argument(
-        "--cache-first", action="store_true", help="Use cache if exists, even if stale"
-    )
-    parser.add_argument(
-        "--cache-only", action="store_true", help="Only use cache, never download"
-    )
-    parser.add_argument(
-        "--cache-minutes",
-        type=int,
-        default=15,
-        help="Cache expiry window in minutes (default 15)",
-    )
-    args = parser.parse_args()
-
-    # Determine cache_mode
-    cache_mode = None
-    if args.no_cache:
-        cache_mode = "no-cache"
-    elif args.cache_first:
-        cache_mode = "cache-first"
-    elif args.cache_only:
-        cache_mode = "cache-only"
-
-    print(f"[INFO] Running with cache_mode={cache_mode}, date={args.date}")
-    session = gartan_login_and_get_session()
-    html = fetch_and_cache_grid_html(
-        session,
-        args.date,
-        cache_minutes=args.cache_minutes,
-        cache_mode=cache_mode,
-    )
-    if html:
-        print(f"[SUCCESS] Grid HTML fetched for {args.date} (length={len(html)})")
-    else:
-        print(f"[FAIL] No grid HTML for {args.date}")
 
 
 def _build_schedule_payload(booking_date):
@@ -667,16 +468,51 @@ def _post_schedule_request(session, schedule_url, payload, headers, booking_date
         "}"
     )
 
-    schedule_resp = session.post(schedule_url, headers=headers, data=raw_payload)
+    schedule_resp = session.post(
+        schedule_url, headers=headers, data=raw_payload, timeout=(5, 20)
+    )
     if schedule_resp.status_code != 200:
         log_debug(
             "error",
             f"Schedule AJAX failed for {booking_date}: {schedule_resp.status_code}",
         )
-        log_debug("error", f"Response body: {schedule_resp.text}")
+        return None
     try:
         grid_html = schedule_resp.json().get("d", "")
         return grid_html
     except Exception as e:
-        log_debug("error", f"Could not extract grid HTML for {booking_date}: {e}")
+        log_debug("error", "Could not extract grid HTML")
         return None
+
+
+if __name__ == "__main__":
+    import argparse
+
+    from config import ingestion_paused
+
+    parser = argparse.ArgumentParser(description="Inspect a scoped grid snapshot.")
+    parser.add_argument("date", help="Booking date in dd/mm/yyyy format")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--no-cache", dest="mode", action="store_const", const="no-cache"
+    )
+    modes.add_argument(
+        "--cache-first", dest="mode", action="store_const", const="cache-first"
+    )
+    modes.add_argument(
+        "--cache-only", dest="mode", action="store_const", const="cache-only"
+    )
+    parser.add_argument("--cache-minutes", type=int, default=15)
+    args = parser.parse_args()
+    if ingestion_paused():
+        raise SystemExit(3)
+    if args.mode != "cache-only":
+        parser.error(
+            "The diagnostic command is offline-only; use run_bot.py for ingestion"
+        )
+    session = None
+    result = fetch_snapshot_for_date(
+        session, args.date, cache_minutes=args.cache_minutes, cache_mode=args.mode
+    )
+    print(f"Snapshot: {result.status} ({result.reason or result.source})")
+    raise SystemExit(0 if result.usable else 1)

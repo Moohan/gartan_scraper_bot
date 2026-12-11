@@ -3,6 +3,14 @@
 import os
 
 
+def ingestion_paused() -> bool:
+    """Fail closed on an unrecognised pause setting; unset preserves behaviour."""
+    return os.environ.get("GARTAN_INGESTION_PAUSED", "false").strip().lower() not in {
+        "false",
+        "0",
+    }
+
+
 class Config:
     """Configuration class with attribute access."""
 
