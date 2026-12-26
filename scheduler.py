@@ -8,16 +8,16 @@ Runs the Gartan scraper every 5 minutes using intelligent cache rules
 
 import logging
 import os
-import shlex
 import sqlite3
-import subprocess
 import sys
 import time
-from datetime import timedelta
 
 import schedule
 
-from config import Config
+from config import Config, ingestion_paused
+from job_runner import BUSY, OUTCOMES, launch_job
+from read_status import readiness
+from time_model import register_time_functions
 from utils import get_auth_lock_info, get_now, is_auth_locked
 
 # Configure logging
@@ -49,91 +49,46 @@ def check_auth_lock():
 
 
 def check_database_health() -> bool:
-    """Check if database exists and has recent data"""
+    """Check verified current data, not merely stored positive intervals."""
+    if not os.path.exists(DB_PATH):
+        return False
     try:
-        if not os.path.exists(DB_PATH):
-            logger.warning("Database does not exist")
-            return False
-
         conn = sqlite3.connect(DB_PATH, detect_types=sqlite3.PARSE_DECLTYPES)
-        cursor = conn.cursor()
-
-        # Check if we have crew data
-        cursor.execute("SELECT COUNT(*) FROM crew")
-        crew_count = cursor.fetchone()[0]
-
-        if crew_count == 0:
-            logger.warning("No crew data in database")
+        try:
+            register_time_functions(conn)
+            conn.execute("BEGIN")
+            state = readiness(conn, get_now())
+            return state["ready"]
+        finally:
             conn.close()
-            return False
-
-        # Check if we have recent availability data
-        cursor.execute(
-            """
-            SELECT COUNT(*) FROM crew_availability
-            WHERE end_time > ?
-        """,
-            (get_now() - timedelta(days=1),),
-        )
-        recent_blocks = cursor.fetchone()[0]
-
-        conn.close()
-
-        logger.info(
-            f"Database health: {crew_count} crew, {recent_blocks} recent blocks"
-        )
-        return recent_blocks > 0
-
-    except Exception as e:
-        logger.error(f"Database health check failed: {e}")
+    except (sqlite3.Error, TypeError, ValueError):
+        logger.warning("Database readiness unavailable")
         return False
 
 
 def run_scraper(max_days: int = 3) -> bool:
-    """Run the scraper with specified parameters"""
-    try:
-        check_auth_lock()
-        logger.info(f"Starting scraper run for {max_days} days")
-
-        # Use cache-first mode for efficiency in production
-        # Run the scraper with static command parts to satisfy security scanners
-        result = subprocess.run(
-            [
-                sys.executable,
-                "run_bot.py",
-                "--max-days",
-                shlex.quote(str(int(max_days))),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,  # 5 minute timeout
-        )
-
-        if result.returncode == 0:
-            logger.info("Scraper run completed successfully")
-            logger.debug(f"Scraper output: {result.stdout}")
-            return True
-        elif result.returncode == 2:
-            logger.critical(
-                "Scraper exited with authentication lock. Shutting down scheduler."
-            )
-            sys.exit(2)
-        else:
-            logger.error(f"Scraper failed with return code {result.returncode}")
-            logger.error(f"Scraper stderr: {result.stderr}")
-            return False
-
-    except subprocess.TimeoutExpired:
-        logger.error("Scraper run timed out after 5 minutes")
+    """Launch the shared bounded ingestion worker."""
+    if ingestion_paused():
+        logger.info("Ingestion paused; skipping scraper run")
         return False
-    except Exception as e:
-        logger.error(f"Error running scraper: {e}")
+    check_auth_lock()
+    code = launch_job(max_days)
+    if code == 2:
+        logger.critical("Authentication lock; shutting down scheduler")
+        sys.exit(2)
+    if code == BUSY:
+        logger.info("Another ingestion job is active")
         return False
+    logger.info("Ingestion outcome: %s", OUTCOMES.get(code, "failed"))
+    return code == 0
 
 
 def scheduled_scrape():
     """Scheduled scraper run with intelligent parameters"""
     logger.info("=" * 50)
+    if ingestion_paused():
+        logger.info("Ingestion paused; skipping scheduled scrape")
+        return
     logger.info("Starting scheduled scrape")
 
     # Check current database health
@@ -168,6 +123,9 @@ def scheduled_scrape():
 
 def initial_data_check():
     """Check if we need to do an initial scrape on startup"""
+    if ingestion_paused():
+        logger.info("Ingestion paused; skipping startup scrape")
+        return
     logger.info("Performing initial data check...")
 
     if not check_database_health():
@@ -188,7 +146,8 @@ def main():
     logger.info("Scheduling scraper to run every 5 minutes")
 
     # Perform initial data check
-    check_auth_lock()
+    if not ingestion_paused():
+        check_auth_lock()
     initial_data_check()
 
     # Schedule the scraper to run every 5 minutes

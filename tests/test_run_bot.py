@@ -26,11 +26,8 @@ def test_run_bot_cli(tmp_path):
         text=True,
         env=_subprocess_env(),
     )
-    assert result.returncode == 0
-    assert (
-        "Saved crew details" in result.stdout
-        or "Saved appliance availability" in result.stdout
-    )
+    assert result.returncode == 1
+    assert "existing database left unchanged" in result.stderr
 
 
 def test_run_bot_cli_cache_preferred(tmp_path):
@@ -44,11 +41,8 @@ def test_run_bot_cli_cache_preferred(tmp_path):
         text=True,
         env=_subprocess_env(),
     )
-    assert result.returncode == 0
-    assert (
-        "Saved crew details" in result.stdout
-        or "Saved appliance availability" in result.stdout
-    )
+    assert result.returncode == 1
+    assert "existing database left unchanged" in result.stderr
 
 
 def test_run_bot_cli_without_cache_flag_stubs_login(tmp_path):
@@ -60,8 +54,11 @@ from unittest.mock import patch
 import run_bot
 
 with patch("run_bot.gartan_login_and_get_session", return_value=None) as login:
-    run_bot.main()
-    login.assert_called_once_with()
+    try:
+        run_bot.main()
+    except SystemExit as exc:
+        login.assert_called_once_with()
+        raise exc
 """
     result = subprocess.run(
         [sys.executable, "-c", script, "--max-days", "1"],
@@ -70,11 +67,8 @@ with patch("run_bot.gartan_login_and_get_session", return_value=None) as login:
         text=True,
         env=_subprocess_env(),
     )
-    assert result.returncode == 0
-    assert (
-        "Saved crew details" in result.stdout
-        or "Saved appliance availability" in result.stdout
-    )
+    assert result.returncode == 1
+    assert "existing database left unchanged" in result.stderr
 
 
 def test_run_bot_cli_missing_crew_details(tmp_path):
@@ -86,9 +80,9 @@ def test_run_bot_cli_missing_crew_details(tmp_path):
         text=True,
         env=_subprocess_env(),
     )
-    # Should fallback to default/test crew details or print a warning
-    assert result.returncode == 0
-    assert "crew" in result.stdout.lower() or "appliance" in result.stdout.lower()
+    # No validated cache is available; do not report an empty ingest as success.
+    assert result.returncode == 1
+    assert "existing database left unchanged" in result.stderr
 
 
 def test_run_bot_cli_invalid_args(tmp_path):

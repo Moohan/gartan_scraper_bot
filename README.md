@@ -20,30 +20,33 @@ The project documentation has been organized into three sections to best address
 
 ## Core API Endpoints
 
-Once running, the standard base path is `http://localhost:5000/v1/`.
+The built-in Flask server uses unprefixed routes at `http://localhost:5000`.
+Except for `/health` and `/ready`, data routes require an authenticated web
+session. A reverse proxy may supply a prefix, but the application does not
+register `/v1`. This repository is not a dispatch or operational status system.
 
-**Crew:**
-
-```bash
-# List all crew (id, name, display_name)
-curl http://localhost:5000/v1/crew
-
-# Status of Crew Member ID 1 ("Are they available?")
-curl http://localhost:5000/v1/crew/1/available
-
-# How long are they available? (e.g. "2.5h")
-curl http://localhost:5000/v1/crew/1/duration
-```
-
-**Appliances:**
-
-```bash
-# Is this engine available based on current manning rules?
-curl http://localhost:5000/v1/appliances/P22P6/available
-
-# How long is the engine available?
-curl http://localhost:5000/v1/appliances/P22P6/duration
-```
+- `GET /health`: process/database liveness; not proof of fresh data.
+- `GET /ready`: HTTP 200 only when current snapshot coverage is verified and
+  fresh for all stored entities; otherwise HTTP 503. Returns a `ready` boolean.
+- `GET /crew`: legacy crew list.
+- `GET /crew/<id>/status` and `GET /appliances/<name>/status`: structured
+  stored source status with `freshness` (fresh/stale/unknown), nullable
+  `available`, `last_known_available`, original `observed_at` and nullable
+  verified `duration_seconds`, `duration`, `end_time` and
+  `end_time_display`. Durations stop at the verified current-day coverage
+  boundary. Stale or unknown observations never claim current availability.
+- Legacy `/crew/<id>/available`, `/crew/<id>/duration`,
+  `/appliances/<name>/available`, and `/appliances/<name>/duration` retain their
+  boolean/string/null shapes and may describe unverified historical blocks;
+  use structured status instead. The existing special appliance's legacy
+  estimate combines the stored positive interval with local rules and stops
+  at the first failing rule boundary. It is not the displayed source status.
+- Crew hours routes retain their existing shapes; contract interpretation
+  remains unverified and must not be treated as credited hours.
+- `/station/now` is deprecated (HTTP 410); no upstream login or fetch occurs
+  in a read request. Use the stored appliance status route instead.
+- `POST /retrieve_more` starts a background job; `GET /fetch_status` reports
+  job state.
 
 ## Management
 

@@ -14,6 +14,12 @@ sys.path.insert(0, ".")
 # flake8: noqa: E402
 import api_server
 from api_server import app
+from db_store import init_db
+
+
+class FakeThread:
+    def start(self):
+        pass
 
 
 class TestAPIEndpoints:
@@ -26,26 +32,8 @@ class TestAPIEndpoints:
         os.close(fd)
         api_server.DB_PATH = self.temp_path
 
-        # Create test database schema
-        conn = sqlite3.connect(self.temp_path)
-        c = conn.cursor()
-
-        c.execute(
-            "CREATE TABLE crew (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, role TEXT, skills TEXT, contract_hours TEXT)"
-        )
-        c.execute(
-            "CREATE TABLE crew_availability (id INTEGER PRIMARY KEY AUTOINCREMENT, crew_id INTEGER NOT NULL, start_time DATETIME NOT NULL, end_time DATETIME NOT NULL)"
-        )
-        c.execute(
-            "CREATE TABLE appliance (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE)"
-        )
-        c.execute(
-            "CREATE TABLE appliance_availability (id INTEGER PRIMARY KEY AUTOINCREMENT, appliance_id INTEGER NOT NULL, start_time DATETIME NOT NULL, end_time DATETIME NOT NULL)"
-        )
-        c.execute(
-            "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, must_change_password INTEGER DEFAULT 1)"
-        )
-        conn.commit()
+        # Use the actual application schema, including snapshot metadata.
+        conn = init_db(self.temp_path)
         conn.close()
 
         # Set up Flask test client
@@ -148,6 +136,7 @@ class TestAPIEndpoints:
         assert "John Smith" in html
         assert "Jane Doe" in html
         assert "P22P6 Status" in html
+        assert "Data: unknown" in html
         assert "Retrieve More Data" in html
 
     def test_crew_list_endpoint(self):
@@ -229,10 +218,10 @@ class TestAPIEndpoints:
 
     def test_week_boundaries_logic(self):
         """Test get_week_boundaries internal helper."""
-        monday, sunday = api_server.get_week_boundaries()
-        assert monday.weekday() == 0  # Monday
-        assert sunday.weekday() == 6  # Sunday
-        assert (sunday - monday).days == 6
+        monday, next_monday = api_server.get_week_boundaries()
+        assert monday.weekday() == 0
+        assert next_monday.weekday() == 0
+        assert next_monday - monday == timedelta(days=7)
 
     def test_hours_precision_logic(self):
         """Test format_hours precision."""
@@ -333,9 +322,13 @@ class TestAPIEndpoints:
             503,
         ]  # Various error responses acceptable
 
-    def test_retrieve_more_endpoint(self):
+    def test_retrieve_more_endpoint(self, monkeypatch):
         self._login()
         """Test the /retrieve_more POST endpoint."""
+        # Do not start a real subprocess in a route test.
+        monkeypatch.setattr(
+            api_server.threading, "Thread", lambda **kwargs: FakeThread()
+        )
         # First call should succeed
         resp = self.client.post("/retrieve_more")
         assert resp.status_code == 200
