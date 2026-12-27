@@ -82,6 +82,18 @@ CREATE TABLE IF NOT EXISTS snapshots (
 );
 """
 
+SNAPSHOT_MEMBER_TABLE = """
+CREATE TABLE IF NOT EXISTS snapshot_members (
+    source TEXT NOT NULL,
+    station TEXT NOT NULL,
+    booking_date TEXT NOT NULL,
+    resolution INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('crew', 'appliance')),
+    entity_id INTEGER NOT NULL,
+    PRIMARY KEY (source, station, booking_date, resolution, kind, entity_id)
+);
+"""
+
 COVERAGE_TABLE = """
 CREATE TABLE IF NOT EXISTS entity_coverage (
     kind TEXT NOT NULL CHECK (kind IN ('crew', 'appliance')),
@@ -138,6 +150,7 @@ def init_db(db_path: str = DB_PATH, reset: bool = False):
     c.execute(APPLIANCE_TABLE)
     c.execute(USERS_TABLE)
     c.execute(SNAPSHOT_TABLE)
+    c.execute(SNAPSHOT_MEMBER_TABLE)
     c.execute(COVERAGE_TABLE)
     c.execute(RULE_COUNTS_TABLE)
     c.execute(APPLIANCE_STATUS_TABLE)
@@ -428,6 +441,7 @@ def ingest_batch(conn, batch, reset=False):
         if reset:
             for table in (
                 "entity_coverage",
+                "snapshot_members",
                 "rule_slot_counts",
                 "appliance_slot_status",
                 "snapshots",
@@ -440,6 +454,11 @@ def ingest_batch(conn, batch, reset=False):
         entity_updates = {}
         for snapshot, entities, rules in staged:
             key, observed_at = _record_snapshot(conn, snapshot)
+            conn.execute(
+                """DELETE FROM snapshot_members
+                WHERE source=? AND station=? AND booking_date=? AND resolution=?""",
+                key,
+            )
             _record_rule_counts(conn, key, observed_at, rules)
             for kind, name, info, coverage, positive in entities:
                 if kind == "crew":
@@ -449,6 +468,10 @@ def ingest_batch(conn, batch, reset=False):
                     entity_id = _upsert_appliance(conn, name)
                     appliance_names.add(name)
                     _record_appliance_status(conn, key, observed_at, entity_id, info)
+                conn.execute(
+                    "INSERT INTO snapshot_members VALUES (?, ?, ?, ?, ?, ?)",
+                    (*key, kind, entity_id),
+                )
                 group = entity_updates.setdefault((kind, entity_id), ([], []))
                 group[0].extend(coverage)
                 group[1].extend(positive)

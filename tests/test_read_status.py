@@ -135,3 +135,31 @@ def test_status_routes_hold_a_read_transaction(client_and_db, monkeypatch):
     assert client.get("/crew/1/status").status_code == 200
     assert client.get("/appliances/Example%20Appliance/status").status_code == 200
     assert client.get("/").status_code == 200
+
+
+def test_readiness_only_checks_current_snapshot_members(client_and_db):
+    client, conn = client_and_db
+    ingest(conn, 5, True)
+    previous, grid = batch_day("31/05/2026", True, ("Historical only",))
+    ingest_batch(conn, [(replace(previous, observed_at=NOW), grid)])
+    assert client.get("/ready").status_code == 200
+
+
+def test_readiness_rejects_expected_member_with_all_unknown_slots(client_and_db):
+    client, conn = client_and_db
+    ingest(conn, 5, True)
+    snapshot, grid = batch_day("01/06/2026", True, ("Example Crew", "Unknown"))
+    unknown = grid["crew_availability"][1]["availability"]
+    for slot in unknown:
+        unknown[slot] = None
+    ingest_batch(conn, [(replace(snapshot, observed_at=NOW), grid)])
+    assert client.get("/ready").status_code == 503
+
+
+def test_readiness_does_not_infer_membership_for_legacy_snapshots(client_and_db):
+    client, conn = client_and_db
+    ingest(conn, 5, True)
+    with conn:
+        conn.execute("DELETE FROM snapshot_members")
+    assert client.get("/crew/1/status").get_json()["available"] is True
+    assert client.get("/ready").status_code == 503

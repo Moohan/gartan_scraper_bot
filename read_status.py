@@ -107,9 +107,14 @@ def readiness(conn, now):
     observed = snapshot[4]
     if not _fresh(observed, now):
         return {"ready": False, "freshness": "stale", "observed_at": observed}
+    key = tuple(snapshot[:4])
     for kind in ("crew", "appliance"):
-        query = "SELECT id FROM crew" if kind == "crew" else "SELECT id FROM appliance"
-        entities = conn.execute(query).fetchall()
+        entities = conn.execute(
+            """SELECT entity_id FROM snapshot_members
+            WHERE source=? AND station=? AND booking_date=? AND resolution=?
+              AND kind=?""",
+            (*key, kind),
+        ).fetchall()
         if not entities or any(
             entity_status(conn, kind, row[0], now)["freshness"] != "fresh"
             for row in entities
