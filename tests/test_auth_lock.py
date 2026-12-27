@@ -72,6 +72,8 @@ def test_run_bot_does_not_create_lock_on_non_credential_auth_error(
     with patch("run_bot.config.auth_lock_path", str(lock_file)):
         with patch("sys.argv", ["run_bot.py", "--max-days", "1"]):
             # Non-credential AuthenticationError should not trigger the auth lock.
-            # It will be caught and logged in run_bot.main, but should not sys.exit(2).
-            run_bot.main()
+            # No validated data is available, but this is not a credential lock.
+            with pytest.raises(SystemExit) as exc:
+                run_bot.main()
+            assert exc.value.code == 1
             assert not lock_file.exists()

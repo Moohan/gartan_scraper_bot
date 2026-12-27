@@ -4,12 +4,14 @@ Transforms raw schedule grid HTML into structured availability blocks for
 crew and appliances, plus helper summarization (next available windows etc.).
 """
 
+import re
 from datetime import datetime as dt
 from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union
 
 from bs4 import BeautifulSoup, NavigableString, Tag  # type: ignore
 
-from utils import get_now, log_debug, parse_uk_date, parse_uk_datetime
+from time_model import as_utc, slot_intervals, slot_start
+from utils import LONDON_TZ, get_now, log_debug, parse_uk_date
 
 # Type aliases for clarity
 GridElement = Union[Tag, NavigableString]
@@ -25,7 +27,7 @@ class GridResult(TypedDict):
     date: Optional[str]
     crew_availability: List[AvailabilityDict]
     appliance_availability: Dict[str, AvailabilityDict]
-    skills_data: Dict[str, Dict[str, int]]
+    skills_data: Dict[str, Any]
 
 
 def safe_find_one(element: Tag, name: str, **kwargs) -> Optional[Tag]:
@@ -40,83 +42,29 @@ def safe_find_all(element: Union[Tag, BeautifulSoup], name: str, **kwargs) -> Li
     return [r for r in results if isinstance(r, Tag)]
 
 
-def _find_next_availability_block(
-    slot_tuples: list[tuple[dt, bool]], start_idx: int, now: dt
-) -> tuple[Optional[dt], Optional[dt], Optional[str]]:
-    """Find next block of continuous availability from given index."""
-    if start_idx >= len(slot_tuples):
-        return None, None, None
-
-    next_avail = None
-    available_for = None
-
-    for idx in range(start_idx, len(slot_tuples)):
-        slot_dt, avail = slot_tuples[idx]
-        if slot_dt >= now and avail:
-            next_avail = slot_dt
-            last_true_dt = slot_dt
-            next_avail_until_dt = None
-
-            # Look ahead for continuous availability
-            for j in range(idx + 1, len(slot_tuples)):
-                next_dt, next_avail_val = slot_tuples[j]
-                if next_avail_val:
-                    last_true_dt = next_dt
-                    if (last_true_dt - slot_dt).total_seconds() / 3600.0 >= 72:
-                        break  # Stop if we have a 72h+ block
-                else:
-                    next_avail_until_dt = next_dt
-                    break
-
-            # Calculate duration
-            duration_hours = (last_true_dt - slot_dt).total_seconds() / 3600.0 + 0.25
-            available_for = (
-                ">72h" if duration_hours >= 72 else f"{round(duration_hours, 2)}h"
-            )
-
-            return next_avail, next_avail_until_dt, available_for
-
-    return None, None, None
-
-
-def _calculate_current_availability(
-    slot_tuples: list[tuple[dt, bool]], now: dt
-) -> tuple[bool, int]:
-    """Check if available right now and get current slot index."""
-    covering_idx = None
-    for idx, (slot_dt, _) in enumerate(slot_tuples):
-        if slot_dt > now:
-            covering_idx = idx - 1 if idx > 0 else 0
-            break
-
-    if covering_idx is None and slot_tuples:
-        covering_idx = len(slot_tuples) - 1
-
-    available_now = False
-    if covering_idx is not None:
-        _, avail = slot_tuples[covering_idx]
-        available_now = avail
-
-    return available_now, covering_idx or 0
-
-
 def _calculate_availability_summary(
-    slot_tuples: list[tuple[dt, bool]], now: dt
+    slot_tuples: list[tuple[dt, bool]], now: dt, resolution: int = 60
 ) -> dict:
-    """Calculates availability summary fields from sorted (datetime, available) tuples."""
-    available_now, current_idx = _calculate_current_availability(slot_tuples, now)
-    next_avail, next_avail_until_dt, available_for = _find_next_availability_block(
-        slot_tuples, current_idx, now
-    )
+    """Summarise verified half-open intervals using elapsed UTC time."""
+    _, positive = slot_intervals(dict(slot_tuples), resolution)
+    now = as_utc(now)
+    available_now = any(start <= now < end for start, end in positive)
+    next_block = next(((s, e) for s, e in positive if e > now), None)
+    next_start = next_end = available_for = None
+    if next_block:
+        start, end = next_block
+        next_start = max(start, now)
+        next_end = end
+        hours = (end - next_start).total_seconds() / 3600
+        available_for = ">72h" if hours >= 72 else f"{round(hours, 2)}h"
+
+    def display(value):
+        return value.astimezone(LONDON_TZ).strftime("%d/%m/%Y %H:%M") if value else None
 
     return {
         "available_now": available_now,
-        "next_available": next_avail.strftime("%d/%m/%Y %H:%M") if next_avail else None,
-        "next_available_until": (
-            next_avail_until_dt.strftime("%d/%m/%Y %H:%M")
-            if next_avail_until_dt
-            else None
-        ),
+        "next_available": display(next_start),
+        "next_available_until": display(next_end),
         "available_for": available_for,
     }
 
@@ -148,7 +96,7 @@ def aggregate_appliance_availability(
         slot_tuples = []
         for slot, avail in availability.items():
             try:
-                slot_dt = parse_uk_datetime(slot)
+                slot_dt = slot_start(slot)
                 slot_tuples.append((slot_dt, avail))
             except Exception:
                 log_debug("parsing", f"Failed to parse slot: {slot}")
@@ -183,7 +131,7 @@ def _get_slot_datetimes(availability: dict) -> list[tuple[dt, bool]]:
     slot_datetimes = []
     for slot, is_avail in availability.items():
         try:
-            slot_dt = parse_uk_datetime(slot)
+            slot_dt = slot_start(slot)
             slot_datetimes.append((slot_dt, is_avail))
         except (ValueError, TypeError):
             log_debug("parsing", f"Failed to parse slot: {slot}")
@@ -257,11 +205,6 @@ def _parse_crew_row(
     slot_datetimes = _get_slot_datetimes(availability)
     summary = _calculate_availability_summary(slot_datetimes, now)
 
-    log_debug(
-        "crew",
-        f"Parsed crew row for {name}: {len(availability)} slots, summary: {summary}",
-    )
-
     return {
         "name": name,
         "role": role,
@@ -270,100 +213,6 @@ def _parse_crew_row(
         "availability": availability,
         **summary,
     }
-
-
-def _find_appliance_name(appliance_row: Optional[Tag]) -> str:
-    """Extract appliance name from row."""
-    if not appliance_row:
-        return "UNKNOWN"
-
-    row_text = appliance_row.get_text(strip=True)
-
-    # Prioritize finding known Scottish FRS appliance IDs
-    if "P22P6" in row_text:
-        return "P22P6"
-
-    import re
-
-    # Regular expression for typical Scottish FRS appliance patterns
-    appliance_pattern = re.compile(r"P\d{2}P[67]")
-    match = appliance_pattern.search(row_text)
-    if match:
-        return match.group(0)
-
-    # Don't return "Appliances" as a name if it's a header row
-    if "Appliances" in row_text:
-        return ""
-
-    # Search all cells (td and th) for any non-empty text (excluding the "Appliances" keyword)
-    for cell in safe_find_all(appliance_row, ["td", "th"]):
-        text = cell.get_text(strip=True)
-        if text and text != "Appliances":
-            return text
-
-    return "UNKNOWN"
-
-
-def _find_appliance_table(soup: BeautifulSoup) -> Optional[Tag]:
-    """Find the appliance table in HTML content."""
-    tables = safe_find_all(soup, "table")
-    for table_idx, table in enumerate(tables):
-        for idx, tr in enumerate(safe_find_all(table, "tr", recursive=False)):
-            tds = safe_find_all(tr, "td", recursive=False)
-            if (
-                tds
-                and tds[0].get_text(strip=True).lower() == "appliances"
-                and tds[0].get("colspan") == "5"
-            ):
-                log_debug(
-                    "appliance",
-                    f"Found 'Appliances' header in table {table_idx}, row {idx}.",
-                )
-                return table
-    return None
-
-
-def _find_time_header_row(table: Tag) -> Optional[Tag]:
-    """Find time header row in appliance table."""
-    trs = safe_find_all(table, "tr", recursive=False)
-    for i in range(len(trs)):
-        tds = safe_find_all(trs[i], "td", recursive=False)
-        if (
-            tds
-            and tds[0].get_text(strip=True).lower() == "appliances"
-            and tds[0].get("colspan") == "5"
-        ):
-            if i + 1 < len(trs):
-                log_debug("appliance", f"Found time header row at index {i+1}.")
-                return trs[i + 1]
-    return None
-
-
-def _extract_appliance_time_slots(time_header_row: Tag) -> list[str]:
-    """Extract time slots from appliance header row."""
-    time_slots = []
-    for cell in safe_find_all(time_header_row, "td")[1:]:
-        slot = parse_time_slot(cell)
-        if slot:
-            time_slots.append(slot)
-    return time_slots
-
-
-def _aggregate_time_blocks(all_availabilities: Dict[str, bool]) -> List[Dict[str, Any]]:
-    """Convert timestamp dictionary into efficient time blocks."""
-    all_times = sorted(all_availabilities.keys())
-    if not all_times:  # No data found
-        return []
-
-
-def _find_rules_table(soup: BeautifulSoup) -> Tuple[Optional[Tag], int]:
-    """Find the rules table and header index."""
-    for table in safe_find_all(soup, "table"):
-        for i, row in enumerate(safe_find_all(table, "tr")):
-            cells = safe_find_all(row, "td")
-            if cells and cells[0].get_text(strip=True) == "Rules":
-                return table, i
-    return None, -1
 
 
 def _normalize_date(date: Optional[str]) -> str:
@@ -378,206 +227,145 @@ def _normalize_date(date: Optional[str]) -> str:
         return str(date)
 
 
-def _parse_skills_row(
-    row: Tag, time_slots: list[str], date_prefix: str
-) -> dict[str, int]:
-    """Parse a single skill row."""
-    cells = safe_find_all(row, "td")
-    avail_data = {}
-
-    if len(cells) > len(time_slots):
-        for i, time_slot in enumerate(time_slots):
-            slot_key = f"{date_prefix} {time_slot}"
-            cell_idx = i + 1
-            if cell_idx < len(cells):
-                avail_text = cells[cell_idx].get_text(strip=True)
-                try:
-                    avail_count = int(avail_text) if avail_text.isdigit() else 0
-                    avail_data[slot_key] = avail_count
-                except ValueError:
-                    avail_data[slot_key] = 0
-
-    return avail_data
+def _section_rows(soup, section):
+    """Yield rows in a named section, bounded by the next known section."""
+    for table in soup.find_all("table"):
+        active = False
+        for row in table.find_all("tr"):
+            if row.find_parent("table") is not table:
+                continue
+            cells = row.find_all(["td", "th"], recursive=False)
+            if not cells:
+                continue
+            label = cells[0].get_text(strip=True).casefold()
+            if label in {"appliances", "rules", "employee", "employees"}:
+                active = label == section
+            if active:
+                yield cells
 
 
-def _find_skills_table(soup: BeautifulSoup) -> Optional[tuple[Tag, int]]:
-    """Find skills/rules table and header row index."""
-    for table in safe_find_all(soup, "table"):
-        for i, row in enumerate(safe_find_all(table, "tr")):
-            cells = safe_find_all(row, "td")
-            if cells and cells[0].get_text(strip=True).lower() == "rules":
-                return table, i
-    return None
+def _header_slots(cells):
+    return [
+        cell.get_text(strip=True).replace(":", "")
+        for cell in cells
+        if re.fullmatch(r"\d{2}:?\d{2}", cell.get_text(strip=True))
+        and "gridheader" in cell.parent.get("class", [])
+    ] or [
+        cell.get_text(strip=True).replace(":", "")
+        for cell in cells
+        if re.fullmatch(r"\d{2}:?\d{2}", cell.get_text(strip=True))
+    ]
 
 
-def _extract_skills_time_slots(header_row: Optional[Tag]) -> list[str]:
-    """Extract time slots from skills table header."""
-    time_slots = []
-    if header_row:
-        header_cells = safe_find_all(header_row, "td")[1:]  # Skip first cell
-        for cell in header_cells:
-            time_text = cell.get_text(strip=True)
-            if time_text.isdigit() and len(time_text) == 4:
-                time_slots.append(time_text)
-    return time_slots
+def _slot_cells(cells, slots):
+    """Use the right-aligned time columns; reject spans inside slot data."""
+    if len(cells) <= len(slots):
+        raise ValueError("Missing row metadata or time columns")
+    values = cells[-len(slots) :]
+    if any(cell.get("colspan", "1") != "1" for cell in values):
+        raise ValueError("Unexpected span inside time columns")
+    return cells[: -len(slots)], values
 
 
-def _parse_skill_row(
-    row: Tag, time_slots: List[str], date_prefix: str
-) -> Dict[str, int]:
-    """Parse a single skill row into time slot availability."""
-    cells = safe_find_all(row, "td")[1:]  # Skip skill name column
-    availability = {}
-    for cell, time_slot in zip(cells, time_slots):
-        if not cell or not time_slot:
-            continue
-        time_key = f"{date_prefix} {time_slot}"
-        # For skills, any non-zero count means available
-        count_text = cell.get_text(strip=True)
-        try:
-            count = int(count_text) if count_text else 0
-            availability[time_key] = count
-        except (ValueError, TypeError):
-            availability[time_key] = 0
-    return availability
-
-
-def parse_skills_table(
-    grid_html: str, date: Optional[str] = None
-) -> Dict[str, Dict[str, Any]]:
-    """Parse skills/rules table for BA, LGV, Total Crew counts."""
-    log_debug("skills", "Parsing skills/rules table...")
+def parse_skills_table(grid_html: str, date: Optional[str] = None) -> Dict[str, Any]:
+    """Retain required/available series separately, including unknown counts."""
     soup = BeautifulSoup(grid_html, "html.parser")
-    table_match = _find_skills_table(soup)
-    if not table_match:
-        log_debug("skills", "No rules table found")
-        return {}
-    table, header_idx = table_match
-    rows = safe_find_all(table, "tr")
-    if header_idx + 1 >= len(rows):
-        log_debug("skills", "No data rows after Rules header")
-        return {"skills_availability": {}}
-    date_prefix = _normalize_date(date)
-    header_row = rows[header_idx + 1]
-    time_slots = _extract_skills_time_slots(header_row)
-    if not time_slots:
-        log_debug("skills", "No valid time slots found")
-        return {"skills_availability": {}}
-    skills_data = {}
-    for row in rows[header_idx + 2 :]:
-        cells = safe_find_all(row, "td")
-        if len(cells) < 2:
+    prefix = _normalize_date(date)
+    slots = []
+    label = None
+    occurrences = {}
+    series = []
+    for cells in _section_rows(soup, "rules"):
+        header = _header_slots(cells)
+        if header:
+            slots = header
             continue
-        skill_name = cells[0].get_text(strip=True)
-        if skill_name in ["BA", "LGV", "Total Crew", "MGR"]:
-            skill_data = _parse_skill_row(row, time_slots, date_prefix)
-            if skill_data:
-                skills_data[skill_name] = skill_data
-    log_debug("skills", f"Parsed skills data: {skills_data}")
-    return {"skills_availability": skills_data}
+        if not slots or cells[0].get_text(strip=True).casefold() == "rules":
+            continue
+        metadata, values = _slot_cells(cells, slots)
+        parts = [cell.get_text(strip=True) for cell in metadata]
+        markers = [part.casefold() for part in parts]
+        metrics = [part for part in markers if part in {"required", "available"}]
+        if len(metrics) != 1:
+            raise ValueError("Unrecognised rule row kind")
+        metric = metrics[0]
+        names = [
+            part
+            for part in parts
+            if part and part.casefold() not in {"required", "available"}
+        ]
+        if names:
+            label = " / ".join(names)
+        if not label:
+            raise ValueError("Rule row has no preceding label")
+        key = (label, metric)
+        occurrence = occurrences.get(key, 0)
+        occurrences[key] = occurrence + 1
+        counts = {}
+        for slot, cell in zip(slots, values):
+            raw = cell.get_text(strip=True)
+            counts[f"{prefix} {slot}"] = int(raw) if raw.isdecimal() else None
+        series.append(
+            {
+                "label": label,
+                "metric": metric,
+                "occurrence": occurrence,
+                "counts": counts,
+            }
+        )
+    return {"rules": series} if series else {}
 
 
-def _find_p22p6_row(table: Tag) -> Optional[Tag]:
-    """Find P22P6 row in appliance table."""
-    for tr_idx, tr in enumerate(safe_find_all(table, "tr", recursive=False)):
-        tds = safe_find_all(tr, "td", recursive=False)
-        if (
-            tds
-            and tds[0].get_text(strip=True) == "P22P6"
-            and tds[0].get("colspan") == "5"
-        ):
-            log_debug("appliance", f"Found P22P6 row at index {tr_idx}.")
-            return tr
-    return None
-
-
-def _parse_appliance_availability_data(
-    appliance_row: Optional[Tag], time_slots: List[str], date_prefix: str
-) -> Dict[str, bool]:
-    """Parse availability data from appliance row."""
-    if not appliance_row:
-        return {f"{date_prefix} {slot}": False for slot in time_slots if slot}
-
-    tds = safe_find_all(appliance_row, "td", recursive=False)
-    avail_cells = tds[1:]
-    return _parse_availability_cells(
-        avail_cells, time_slots, date_prefix, entity_type="appliance"
-    )
-
-
-def _find_appliance_rows(soup: BeautifulSoup) -> List[Tuple[Tag, Tag]]:
-    """Find all appliance header and data rows."""
-    appliance_rows = []
-
-    # 1. Direct search for P22P6 (most reliable for the user's report)
-    for table in safe_find_all(soup, "table"):
-        rows = safe_find_all(table, "tr")
-        potential_header = None
-        for i, row in enumerate(rows):
-            text = row.get_text()
-            if "Appliances" in text:
-                if i + 1 < len(rows):
-                    potential_header = rows[i + 1]
-
-            if "P22P6" in text:
-                # If we found P22P6, use the nearest Appliances header if seen,
-                # otherwise fallback to the immediately preceding row.
-                header = (
-                    potential_header
-                    if potential_header
-                    else (rows[i - 1] if i > 0 else None)
-                )
-                if header:
-                    appliance_rows.append((header, row))
-
-    # 2. If P22P6 wasn't found specifically, target the standard Appliances section
-    if not appliance_rows:
-        for table in safe_find_all(soup, "table", attrs={"id": "gridAvail"}):
-            rows = safe_find_all(table, "tr")
-            appliance_header = None
-            for i, row in enumerate(rows):
-                if "Appliances" in row.get_text():
-                    if i + 1 < len(rows):
-                        appliance_header = rows[i + 1]
-                        # Collect next few non-empty rows as appliances
-                        for j in range(i + 2, min(i + 10, len(rows))):
-                            data_row = rows[j]
-                            if data_row.get_text(strip=True):
-                                appliance_rows.append((appliance_header, data_row))
-                    break
-
-    return appliance_rows
+def _appliance_slot(cell):
+    """Normalise semantic status when present; never infer a negative from absence."""
+    title = cell.get("title", "")
+    text = cell.get_text(strip=True)
+    semantic = []
+    for value in (title, text):
+        if not isinstance(value, str):
+            continue
+        match = re.search(
+            r"(?:^|\)\s*)(not available|unavailable|available)\s*$",
+            value,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            semantic.append(match.group(1).casefold() == "available")
+    if semantic:
+        if len(set(semantic)) != 1:
+            return None, "conflicting-text"
+        return semantic[0], "text"
+    if has_available_style(cell):
+        return True, "colour"
+    return None, "unknown"
 
 
 def parse_appliance_availability(
     grid_html: str, date: Optional[str] = None
 ) -> Dict[str, Dict[str, Any]]:
-    """Parse appliance availability grid and returns dictionary of time slots with availability."""
-    log_debug("appliance", "Parsing appliance availability grid...")
+    """Parse all appliance rows within their section, independent of identifiers."""
     soup = BeautifulSoup(grid_html, "html.parser")
-
-    appliance_rows = _find_appliance_rows(soup)
-    if not appliance_rows:
-        log_debug("appliance", "No appliance rows found")
-        return {}
-
-    all_appliances = {}
-    for header_row, data_row in appliance_rows:
-        time_slots = _extract_appliance_time_slots(header_row)
-        if not time_slots:
+    prefix = _normalize_date(date)
+    slots = []
+    appliances = {}
+    for cells in _section_rows(soup, "appliances"):
+        header = _header_slots(cells)
+        if header:
+            slots = header
             continue
-
-        appliance_name = _find_appliance_name(data_row)
-        if not appliance_name:
+        if not slots or cells[0].get_text(strip=True).casefold() == "appliances":
             continue
-
-        date_prefix = _normalize_date(date)
-        availability_data = _parse_appliance_availability_data(
-            data_row, time_slots, date_prefix
-        )
-        all_appliances[appliance_name] = {"availability": availability_data}
-
-    return all_appliances
+        metadata, values = _slot_cells(cells, slots)
+        name = metadata[0].get_text(strip=True)
+        if not name or name in appliances:
+            raise ValueError("Missing or duplicate appliance label")
+        availability = {}
+        provenance = {}
+        for slot, cell in zip(slots, values):
+            key = f"{prefix} {slot}"
+            availability[key], provenance[key] = _appliance_slot(cell)
+        appliances[name] = {"availability": availability, "provenance": provenance}
+    return appliances
 
 
 def safe_get_text(cell: Optional[Tag]) -> str:
@@ -652,7 +440,7 @@ def aggregate_crew_availability(
         slot_tuples = []
         for slot, avail in crew["_all_slots"]:
             try:
-                slot_dt = parse_uk_datetime(slot)
+                slot_dt = slot_start(slot)
                 slot_tuples.append((slot_dt, avail))
             except Exception:
                 log_debug("parsing", f"Failed to parse slot: {slot}")
@@ -661,11 +449,6 @@ def aggregate_crew_availability(
 
         summary = _calculate_availability_summary(slot_tuples, now)
         crew.update(summary)
-        log_debug(
-            "crew",
-            f"Calculated summary for {crew['name']}: available_now={summary['available_now']}, next_available={summary['next_available']}",
-        )
-
         del crew["_all_slots"]
 
     return list(crew_dict.values())
@@ -740,10 +523,10 @@ def parse_station_feed_html(html_content: str) -> Dict[str, Dict[str, Any]]:
     return availability_data
 
 
-def _is_crew_available_in_cell(cell: Optional[Tag]) -> bool:
+def _is_crew_available_in_cell(cell: Optional[Tag]) -> Optional[bool]:
     """Check if crew member is available based on cell content."""
     if cell is None:
-        return False
+        return None
 
     style = cell.get("style", "")
     cell_text = cell.get_text(strip=True)
@@ -782,8 +565,8 @@ def _is_crew_available_in_cell(cell: Optional[Tag]) -> bool:
     if isinstance(classes, list) and "schTD" in classes and cell_text == "":
         return True
 
-    # Default to not available if no availability indicators are found.
-    return False
+    # An unrecognised code or blank unclassified cell is not a verified negative.
+    return None
 
 
 def _parse_availability_cells(
@@ -791,21 +574,18 @@ def _parse_availability_cells(
     time_slots: List[str],
     date_prefix: str,
     entity_type: str = "crew",
-) -> Dict[str, bool]:
+) -> Dict[str, Optional[bool]]:
     """Parse availability cells for crew/appliance row."""
     availability = {}
-    for i, cell in enumerate(avail_cells):
-        slot = time_slots[i]
+    for i, slot in enumerate(time_slots):
+        cell = avail_cells[i] if i < len(avail_cells) else None
         slot_key = f"{date_prefix} {slot}"
 
-        is_available = False
+        is_available = None
         if entity_type == "crew":
             is_available = _is_crew_available_in_cell(cell)
-        elif entity_type == "appliance":
-            style = cell.get("style", "")
-            if isinstance(style, str):
-                if has_available_style(cell):
-                    is_available = True
+        elif entity_type == "appliance" and cell is not None:
+            is_available, _ = _appliance_slot(cell)
 
         availability[slot_key] = is_available
 

@@ -13,7 +13,7 @@ import threading
 import time
 from multiprocessing import Process
 
-from config import Config
+from config import Config, ingestion_paused
 
 # Configure logging
 logging.basicConfig(
@@ -134,7 +134,9 @@ def main():
 
         # Wait for database to be populated
         logger.info("Waiting for initial data...")
-        if wait_for_database():
+        if ingestion_paused():
+            logger.info("Ingestion paused - starting API without waiting for data")
+        elif wait_for_database():
             logger.info("Database ready - starting API server")
         else:
             logger.warning("Starting API server without confirmed database")

@@ -19,7 +19,9 @@ specification/*
 .env.local
 .env.*
 !.env.example
-__pycache__/*
+__pycache__/
+*.py[cod]
+*.db-journal
 _cache/*
 logs/*
 gartan_debug.log

@@ -41,13 +41,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function showError(msg) {
         if (statusContainer) {
-            statusContainer.innerHTML = `<div class="fetch-status-error">Error: ${msg}</div>`;
+            statusContainer.textContent = `Error: ${msg}`;
         }
     }
 
     function showStatus(msg) {
         if (statusContainer) {
-            statusContainer.innerHTML = `<div class="fetch-status-msg">${msg}</div>`;
+            statusContainer.textContent = msg;
         }
     }
 
@@ -63,10 +63,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 clearTimeout(refreshTimer);
                 return true;
             } else {
-                if (state.error) {
-                    showError(state.error);
+                if (state.paused) {
+                    showStatus('Ingestion paused');
+                    if (retrieveBtn) retrieveBtn.disabled = true;
+                    return 'paused';
+                }
+                if (state.error || (state.job && state.job.status !== 'success')) {
+                    showError(state.error || state.job.status);
                     if (retrieveBtn) retrieveBtn.disabled = false;
-                    return false;
+                    return 'error';
                 }
                 // If it was in progress but now isn't, and no error, reload
                 return false;
@@ -83,16 +88,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
         pollingInterval = setInterval(async () => {
             const inProgress = await checkStatus();
-            if (!inProgress) {
+            if (inProgress !== true) {
                 clearInterval(pollingInterval);
-                showStatus('✅ Done! Refreshing...');
-                setTimeout(() => window.location.reload(), 1000);
+                pollingInterval = null;
+                if (inProgress === false) {
+                    showStatus('Done. Refreshing…');
+                    setTimeout(() => window.location.reload(), 1000);
+                }
             }
         }, 3000);
     }
 
     // Check on page load if a fetch is already happening
     checkStatus().then(inProgress => {
-        if (inProgress) startPolling();
+        if (inProgress === true) startPolling();
     });
 });
